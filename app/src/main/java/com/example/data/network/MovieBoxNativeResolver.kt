@@ -1,0 +1,1200 @@
+package com.example.data.network
+
+import android.content.Context
+import android.util.Base64
+import com.example.data.model.CaptionTrack
+import com.example.data.model.DetailResponse
+import com.example.data.model.DiagnosticResult
+import com.example.data.model.DiagnosticsResponse
+import com.example.data.model.DubOption
+import com.example.data.model.EpisodesResponse
+import com.example.data.model.HealthResponse
+import com.example.data.model.HomeFeed
+import com.example.data.model.HomeFeedSection
+import com.example.data.model.MediaSummary
+import com.example.data.model.NormalizedStreamSource
+import com.example.data.model.SeasonInfo
+import com.example.data.model.SeasonResolution
+import com.example.data.model.StreamSource
+import com.example.data.model.VlcSourcesResponse
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Native MovieBox resolver modeled directly after Anime-'s LocalMovieBoxServer.kt:
+ * Queries api.inmoviebox.com using signed mobile BFF headers (visitor-login, subject-api/get
+ * resourceDetectors -> CloudFront macdn.hakunaymatata.com, play-info/v2 with urlprefix= bypass,
+ * UGC collection/video download-list -> bcdn.hakunaymatata.com, and /sniff/config).
+ */
+class MovieBoxNativeResolver(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val prefs by lazy {
+        appContext.getSharedPreferences("moviebox_native_prefs", Context.MODE_PRIVATE)
+    }
+
+    @Volatile
+    private var cachedGuestToken: String? = null
+
+    suspend fun resolveStreams(
+        subjectId: String,
+        season: Int,
+        episode: Int
+    ): List<StreamSource> = withContext(Dispatchers.IO) {
+        if (subjectId.isBlank()) return@withContext emptyList()
+        val isSeries = season > 0 || episode > 0
+        val targetSe = if (isSeries) season.coerceAtLeast(1) else 0
+        val targetEp = if (isSeries) episode.coerceAtLeast(1) else 1
+
+        val discovered = mutableListOf<StreamSource>()
+        val seenUrls = mutableSetOf<String>()
+
+        fun addStream(source: StreamSource) {
+            val u = source.url?.trim().orEmpty()
+            if (u.isBlank() || source.isStubStream || !seenUrls.add(u)) return
+            discovered.add(source)
+        }
+
+        // 1. Subject detail -> resourceDetectors (yields CloudFront macdn.hakunaymatata.com & resourceId)
+        val detailJson = runCatching {
+            makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/get", mapOf("subjectId" to subjectId))
+        }.getOrNull()
+        val detailData = detailJson?.optJSONObject("data")
+        val detectors = detailData?.optJSONArray("resourceDetectors")
+        var firstResourceId: String? = null
+
+        if (detectors != null) {
+            for (i in 0 until detectors.length()) {
+                val det = detectors.optJSONObject(i) ?: continue
+                if (firstResourceId.isNullOrBlank()) {
+                    firstResourceId = det.optString("resourceId").takeIf { it.isNotBlank() }
+                }
+                val directDl = det.optString("downloadUrl")
+                if (directDl.isNotBlank() && !isDummyUrl(directDl)) {
+                    val qVal = parseResolution(
+                        det.optString("resolutions").ifBlank { det.optString("resolution") },
+                        directDl,
+                        fallback = 720
+                    )
+                    val sizeMb = parseSizeMb(det.optString("totalSize"))
+                    addStream(
+                        StreamSource(
+                            source = "CineStream Native CloudFront",
+                            format = detectFormat(directDl),
+                            quality = "${qVal}p",
+                            qualityValue = qVal,
+                            resolutionTag = qVal.toString(),
+                            url = directDl,
+                            sizeMb = sizeMb,
+                            codec = if (directDl.contains("h265", ignoreCase = true)) "hevc" else "h264",
+                            headers = mapOf("User-Agent" to EXO_NATIVE_UA)
+                        )
+                    )
+                }
+
+                // Movie detector sniffer fallback (Engine 3 in Anime-)
+                if (!isSeries) {
+                    val rLink = det.optString("resourceLink").ifBlank { det.optString("sourceUrl") }
+                    if (rLink.isNotBlank() && !isDummyUrl(rLink)) {
+                        val sniffed = sniffConfigUrl(rLink, subjectId)
+                        if (sniffed != null && !isDummyUrl(sniffed)) {
+                            val qVal = parseResolution(
+                                det.optString("resolutions").ifBlank { det.optString("resolution") },
+                                sniffed,
+                                fallback = 1080
+                            )
+                            addStream(
+                                StreamSource(
+                                    source = "CineStream Native Sniffer",
+                                    format = detectFormat(sniffed),
+                                    quality = "${qVal}p",
+                                    qualityValue = qVal,
+                                    resolutionTag = qVal.toString(),
+                                    url = sniffed,
+                                    sizeMb = 0.0,
+                                    codec = "h264",
+                                    headers = mapOf("User-Agent" to EXO_NATIVE_UA)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Official /subject-api/play-info/v2 + Anti-Piracy Dummy Bypass (urlprefix= -> index.m3u8)
+        val playParams = mutableMapOf(
+            "subjectId" to subjectId,
+            "host" to "api6.aoneroom.com"
+        )
+        if (isSeries) {
+            playParams["se"] = targetSe.toString()
+            playParams["ep"] = targetEp.toString()
+        }
+        if (!firstResourceId.isNullOrBlank()) {
+            playParams["resourceId"] = firstResourceId
+        }
+        val playJson = runCatching {
+            makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/play-info/v2", playParams)
+        }.getOrNull()
+        val playData = playJson?.optJSONObject("data")
+        val globalCookie = playJson?.optString("signCookie").orEmpty()
+            .ifBlank { playData?.optString("signCookie").orEmpty() }
+        val rawPlayStreams = playData?.optJSONArray("streamList") ?: playData?.optJSONArray("streams")
+
+        if (rawPlayStreams != null) {
+            for (i in 0 until rawPlayStreams.length()) {
+                val st = rawPlayStreams.optJSONObject(i) ?: continue
+                var streamUrl = st.optString("url")
+                val cookie = st.optString("signCookie").ifBlank { globalCookie }
+                val bypassed = decodeUrlPrefixCookie(cookie)
+                if (!bypassed.isNullOrBlank()) {
+                    streamUrl = bypassed
+                }
+                if (streamUrl.isBlank() || isDummyUrl(streamUrl)) continue
+
+                val qVal = parseResolution(
+                    st.optString("resolutions").ifBlank { st.optString("resolution") },
+                    streamUrl,
+                    fallback = 1080
+                )
+                val sizeMb = parseSizeMb(st.optString("size"))
+                val durSec = st.optInt("duration", 0).takeIf { it > 0 }
+                addStream(
+                    StreamSource(
+                        source = "CineStream Native PlayInfo",
+                        format = detectFormat(streamUrl, st.optString("format")),
+                        quality = "${qVal}p",
+                        qualityValue = qVal,
+                        resolutionTag = st.optString("resolutions").ifBlank { qVal.toString() },
+                        url = streamUrl,
+                        sizeMb = sizeMb,
+                        codec = st.optString("codecName").ifBlank { "h264" },
+                        durationSec = durSec,
+                        cookie = cookie.takeIf { it.isNotBlank() },
+                        headers = mapOf(
+                            "User-Agent" to EXO_NATIVE_UA,
+                            "Referer" to "https://api.inmoviebox.com/"
+                        )
+                    )
+                )
+            }
+        }
+
+        // 3. Engine 1: UGC Bypass (/ugc/video/first-by-subject -> collection/download-list or video/download)
+        val ugcFirstJson = runCatching {
+            makeOfficialRequest("GET", "/wefeed-mobile-bff/ugc/video/first-by-subject", mapOf("subjectId" to subjectId))
+        }.getOrNull()
+        val ugcFirstData = ugcFirstJson?.optJSONObject("data")
+        val ugcVideoId = ugcFirstData?.optString("ugcVideoId")
+        val belongToCollection = ugcFirstData?.optJSONObject("belongToCollection")
+        val collectionId = belongToCollection?.optString("collectionId")
+
+        if (!collectionId.isNullOrBlank()) {
+            val totalVideos = belongToCollection.optInt("videoNum", 0)
+            val totalPages = maxOf(1, ((totalVideos - 1) / 50) + 1)
+            val primaryPage = maxOf(1, minOf(totalPages, ((targetEp - 1) / 50) + 1))
+            val pagesToTry = linkedSetOf(primaryPage, (primaryPage - 1).coerceAtLeast(1), (primaryPage + 1).coerceAtMost(totalPages), 1)
+            val epRegex = Regex("""(?i)(?:s0*${targetSe}\s*)?(?:ep|episode|e|#|\s|^)0*${targetEp}(?:[^\d]|$)""")
+
+            var matchedItem: JSONObject? = null
+            for (page in pagesToTry) {
+                val dlJson = runCatching {
+                    makeOfficialRequest(
+                        "GET",
+                        "/wefeed-mobile-bff/ugc/collection/download-list",
+                        mapOf("collectionId" to collectionId, "page" to page.toString(), "perPage" to "50")
+                    )
+                }.getOrNull()
+                val items = dlJson?.optJSONObject("data")?.optJSONArray("items") ?: continue
+                for (idx in 0 until items.length()) {
+                    val item = items.optJSONObject(idx) ?: continue
+                    val itemEp = listOf("episode", "ep", "episodeNumber", "order", "seq")
+                        .firstNotNullOfOrNull { key -> item.optString(key).toIntOrNull() }
+                    if (itemEp == targetEp) {
+                        matchedItem = item
+                        break
+                    }
+                    val epTitle = item.optString("epTitle")
+                    val title = item.optString("title")
+                    if (epRegex.containsMatchIn(epTitle) || epRegex.containsMatchIn(title)) {
+                        matchedItem = item
+                        break
+                    }
+                }
+                if (matchedItem == null && targetEp == 1 && page == 1 && items.length() > 0) {
+                    matchedItem = items.optJSONObject(0)
+                }
+                if (matchedItem != null) break
+            }
+
+            val resources = matchedItem?.optJSONArray("resources")
+            if (resources != null) {
+                extractUgcResources(resources, "CineStream UGC CDN", ::addStream)
+            }
+        }
+
+        if ((!isSeries || targetEp == 1) && !ugcVideoId.isNullOrBlank()) {
+            val ugcDlJson = runCatching {
+                makeOfficialRequest("GET", "/wefeed-mobile-bff/ugc/video/download", mapOf("ugcVideoId" to ugcVideoId))
+            }.getOrNull()
+            val items = ugcDlJson?.optJSONObject("data")?.optJSONArray("items")
+            if (items != null) {
+                for (i in 0 until items.length()) {
+                    val res = items.optJSONObject(i)?.optJSONArray("resources") ?: continue
+                    extractUgcResources(res, "CineStream UGC CDN", ::addStream)
+                }
+            }
+        }
+
+        // 4. Engine 2: Cloud Sniffer Engine (/subject-api/resource -> /sniff/config) if still sparse
+        if (discovered.isEmpty()) {
+            val page = maxOf(0, (targetEp - 1) / 20)
+            val resJson = runCatching {
+                makeOfficialRequest(
+                    "GET",
+                    "/wefeed-mobile-bff/subject-api/resource",
+                    mapOf("subjectId" to subjectId, "page" to page.toString(), "perPage" to "20", "pagerMode" to "0")
+                )
+            }.getOrNull()
+            val resData = resJson?.optJSONObject("data")
+            val resItems = resData?.optJSONArray("list") ?: resData?.optJSONArray("items")
+            if (resItems != null) {
+                for (i in 0 until resItems.length()) {
+                    val it = resItems.optJSONObject(i) ?: continue
+                    val itEp = it.optString("ep").toIntOrNull() ?: it.optString("episode").toIntOrNull() ?: 0
+                    if (!isSeries || itEp == targetEp || itEp == 0) {
+                        val sUrl = it.optString("sourceUrl").ifBlank { it.optString("resourceLink") }
+                        if (sUrl.isNotBlank() && !isDummyUrl(sUrl)) {
+                            val sniffed = sniffConfigUrl(sUrl, subjectId)
+                            if (sniffed != null && !isDummyUrl(sniffed)) {
+                                val qVal = parseResolution(
+                                    it.optString("resolutions").ifBlank { it.optString("resolution") },
+                                    sniffed,
+                                    fallback = 720
+                                )
+                                addStream(
+                                    StreamSource(
+                                        source = "CineStream Native Sniffer",
+                                        format = detectFormat(sniffed),
+                                        quality = "${qVal}p",
+                                        qualityValue = qVal,
+                                        resolutionTag = qVal.toString(),
+                                        url = sniffed,
+                                        sizeMb = parseSizeMb(it.optString("size")),
+                                        codec = it.optString("codecName").ifBlank { "h264" },
+                                        headers = mapOf("User-Agent" to EXO_NATIVE_UA)
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        discovered
+    }
+
+    suspend fun resolveCaptions(
+        subjectId: String,
+        season: Int,
+        episode: Int
+    ): List<CaptionTrack> = withContext(Dispatchers.IO) {
+        if (subjectId.isBlank()) return@withContext emptyList()
+        val tracks = mutableListOf<CaptionTrack>()
+        val seen = mutableSetOf<String>()
+
+        val detailJson = runCatching {
+            makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/get", mapOf("subjectId" to subjectId))
+        }.getOrNull()
+        val detectors = detailJson?.optJSONObject("data")?.optJSONArray("resourceDetectors")
+        val resourceIds = mutableListOf<String>()
+        if (detectors != null) {
+            for (i in 0 until detectors.length()) {
+                val rId = detectors.optJSONObject(i)?.optString("resourceId").orEmpty()
+                if (rId.isNotBlank() && rId !in resourceIds) resourceIds.add(rId)
+            }
+        }
+        if (resourceIds.isEmpty()) resourceIds.add("0")
+
+        for (rId in resourceIds.take(2)) {
+            val params = mutableMapOf("subjectId" to subjectId, "resourceId" to rId)
+            if (season > 0 || episode > 0) {
+                params["se"] = season.coerceAtLeast(1).toString()
+                params["ep"] = episode.coerceAtLeast(1).toString()
+            }
+            val subJson = runCatching {
+                makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/get-ext-captions", params)
+            }.getOrNull() ?: continue
+            val subData = subJson.optJSONObject("data")
+            val list = subData?.optJSONArray("extCaptions") ?: subData?.optJSONArray("list") ?: continue
+            for (i in 0 until list.length()) {
+                val item = list.optJSONObject(i) ?: continue
+                val url = item.optString("url")
+                if (url.isNotBlank() && seen.add(url)) {
+                    tracks.add(
+                        CaptionTrack(
+                            id = item.optString("id").ifBlank { url.hashCode().toString() },
+                            language = item.optString("lanName").ifBlank { item.optString("language").ifBlank { "English" } },
+                            code = item.optString("lan").ifBlank { "en" },
+                            url = url,
+                            size = item.optString("size").takeIf { it.isNotBlank() }
+                        )
+                    )
+                }
+            }
+        }
+        tracks
+    }
+
+    suspend fun searchNative(
+        query: String,
+        page: Int = 1,
+        perPage: Int = 20
+    ): List<MediaSummary> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return@withContext emptyList()
+
+        val payload = JSONObject().apply {
+            put("keyword", trimmed)
+            put("page", page)
+            put("perPage", perPage)
+            put("pageSize", perPage)
+            put("subjectType", 0)
+            put("type", 0)
+        }.toString()
+
+        // 1. Signed Mobile BFF POST /subject-api/search
+        val primaryJson = runCatching {
+            makeOfficialRequest(
+                method = "POST",
+                endpoint = "/wefeed-mobile-bff/subject-api/search",
+                bodyString = payload
+            )
+        }.getOrNull()
+        val primaryItems = parseSearchItemsFromJson(primaryJson)
+        if (primaryItems.isNotEmpty()) return@withContext primaryItems
+
+        // 2. Signed Mobile BFF POST /subject-api/search-v2 (newer BFF route)
+        val v2Json = runCatching {
+            makeOfficialRequest(
+                method = "POST",
+                endpoint = "/wefeed-mobile-bff/subject-api/search-v2",
+                bodyString = payload
+            )
+        }.getOrNull()
+        val v2Items = parseSearchItemsFromJson(v2Json)
+        if (v2Items.isNotEmpty()) return@withContext v2Items
+
+        // 3. Public H5 Web BFF POST (same upstream used by Moviebox-API on Render)
+        val h5Json = runCatching {
+            makeH5PostRequest(
+                endpoint = "/wefeed-h5-bff/web/subject/search",
+                bodyString = JSONObject().apply {
+                    put("keyword", trimmed)
+                    put("page", page)
+                    put("perPage", perPage)
+                    put("subjectType", 0)
+                }.toString()
+            )
+        }.getOrNull()
+        val h5Items = parseSearchItemsFromJson(h5Json)
+        if (h5Items.isNotEmpty()) return@withContext h5Items
+
+        emptyList()
+    }
+
+    private fun parseSearchItemsFromJson(respJson: JSONObject?): List<MediaSummary> {
+        val data = respJson?.optJSONObject("data") ?: return emptyList()
+        val candidateObjects = mutableListOf<JSONObject>()
+
+        fun collectFromArray(arr: JSONArray?) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val nestedSubjects = obj.optJSONArray("subjects") ?: obj.optJSONArray("items")
+                if (nestedSubjects != null && obj.optString("subjectId").isBlank()) {
+                    collectFromArray(nestedSubjects)
+                } else {
+                    candidateObjects.add(obj)
+                }
+            }
+        }
+
+        collectFromArray(data.optJSONArray("items"))
+        if (candidateObjects.isEmpty()) collectFromArray(data.optJSONArray("subjects"))
+        if (candidateObjects.isEmpty()) collectFromArray(data.optJSONArray("subjectList"))
+        if (candidateObjects.isEmpty()) collectFromArray(data.optJSONArray("results"))
+        if (candidateObjects.isEmpty()) collectFromArray(data.optJSONArray("list"))
+
+        val out = mutableListOf<MediaSummary>()
+        for (obj in candidateObjects) {
+            val sid = obj.optString("subjectId")
+                .ifBlank { obj.optString("subject_id") }
+                .ifBlank { obj.optLong("subjectId", 0L).takeIf { it > 0L }?.toString().orEmpty() }
+            val title = obj.optString("title").trim()
+            if (sid.isBlank() || title.isBlank()) continue
+
+            val coverUrl = obj.optJSONObject("cover")?.optString("url")
+                ?.takeIf { it.isNotBlank() }
+                ?: obj.optString("cover").takeIf { it.startsWith("http") }.orEmpty()
+            val subjectType = obj.optInt("subjectType", obj.optInt("subject_type", 1))
+            val isSeries = subjectType == 2 ||
+                obj.optString("type").equals("Series", ignoreCase = true)
+            val rating = obj.optString("imdbRatingValue")
+                .ifBlank { obj.optString("imdb_rating") }
+                .takeUnless { it == "null" || it == "0" || it == "0.0" }
+                .orEmpty()
+            val releaseDate = obj.optString("releaseDate")
+                .ifBlank { obj.optString("release_date") }
+                .takeUnless { it == "null" }
+                .orEmpty()
+
+            out.add(
+                MediaSummary(
+                    subjectId = sid,
+                    title = title,
+                    posterUrl = coverUrl,
+                    backdropUrl = coverUrl,
+                    rating = rating,
+                    year = releaseDate.take(4),
+                    isSeries = isSeries,
+                    genre = obj.optString("genre").takeUnless { it == "null" }.orEmpty(),
+                    detailPath = obj.optString("detailPath")
+                        .ifBlank { obj.optString("detail_path") }
+                        .takeIf { it.isNotBlank() && it != "null" },
+                    description = obj.optString("description").takeUnless { it == "null" }.orEmpty()
+                )
+            )
+        }
+        return out.distinctBy { it.subjectId }
+    }
+
+    suspend fun getDetailNative(subjectId: String): DetailResponse? = withContext(Dispatchers.IO) {
+        if (subjectId.isBlank()) return@withContext null
+        val respJson = runCatching {
+            makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/get", mapOf("subjectId" to subjectId))
+        }.getOrNull() ?: runCatching {
+            makeH5GetRequest("/wefeed-h5-bff/web/subject/detail", mapOf("subjectId" to subjectId))
+        }.getOrNull() ?: return@withContext null
+
+        val data = respJson.optJSONObject("data") ?: return@withContext null
+        val subjectObj = data.optJSONObject("subject") ?: data
+        val title = subjectObj.optString("title").takeUnless { it == "null" }.orEmpty()
+        if (title.isBlank()) return@withContext null
+
+        val coverUrl = subjectObj.optJSONObject("cover")?.optString("url")
+            ?.takeIf { it.isNotBlank() }
+            ?: subjectObj.optString("cover").takeIf { it.startsWith("http") }.orEmpty()
+        val subjectType = subjectObj.optInt("subjectType", 1)
+
+        val dubsArr = data.optJSONArray("dubs") ?: subjectObj.optJSONArray("dubs")
+        val dubs = buildList {
+            if (dubsArr != null) {
+                for (i in 0 until dubsArr.length()) {
+                    val d = dubsArr.optJSONObject(i) ?: continue
+                    val dId = d.optString("subjectId")
+                        .ifBlank { d.optString("subject_id") }
+                        .takeIf { it.isNotBlank() && it != "null" }
+                        .orEmpty()
+                    val dCode = d.optString("lanCode")
+                        .ifBlank { d.optString("langCode") }
+                        .ifBlank { d.optString("language") }
+                        .takeIf { it.isNotBlank() && it != "null" }
+                    val dName = d.optString("lanName")
+                        .ifBlank { d.optString("langName") }
+                        .ifBlank { d.optString("lang_name") }
+                        .ifBlank { d.optString("name") }
+                        .ifBlank { dCode.orEmpty().uppercase() }
+                        .takeIf { it.isNotBlank() && it != "null" }
+                    if (dId.isNotBlank()) {
+                        add(
+                            DubOption(
+                                subjectId = dId,
+                                langName = dName ?: "Audio",
+                                language = dCode
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        DetailResponse(
+            subjectId = subjectObj.optString("subjectId").ifBlank { subjectId },
+            title = title,
+            subjectType = subjectType,
+            type = if (subjectType == 2) "Series" else "Movie",
+            description = subjectObj.optString("description").takeUnless { it == "null" }.orEmpty(),
+            releaseDate = subjectObj.optString("releaseDate").takeUnless { it == "null" }.orEmpty(),
+            duration = subjectObj.optString("duration").takeUnless { it == "null" }.orEmpty(),
+            imdbRating = subjectObj.optString("imdbRatingValue").takeUnless { it == "null" }.orEmpty(),
+            genre = subjectObj.optString("genre").takeUnless { it == "null" }.orEmpty(),
+            country = subjectObj.optString("countryName").takeUnless { it == "null" }.orEmpty(),
+            cover = coverUrl,
+            detailPath = subjectObj.optString("detailPath").takeIf { it.isNotBlank() && it != "null" },
+            dubs = dubs.takeIf { it.isNotEmpty() }
+        )
+    }
+
+    suspend fun getEpisodesNative(subjectId: String): EpisodesResponse? = withContext(Dispatchers.IO) {
+        if (subjectId.isBlank()) return@withContext null
+        val respJson = runCatching {
+            makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/get", mapOf("subjectId" to subjectId))
+        }.getOrNull() ?: runCatching {
+            makeH5GetRequest("/wefeed-h5-bff/web/subject/detail", mapOf("subjectId" to subjectId))
+        }.getOrNull() ?: return@withContext null
+
+        val data = respJson.optJSONObject("data") ?: return@withContext null
+        val subjectObj = data.optJSONObject("subject")
+        val seasonsArr = data.optJSONObject("resource")?.optJSONArray("seasons")
+            ?: subjectObj?.optJSONObject("resource")?.optJSONArray("seasons")
+            ?: data.optJSONArray("seasons")
+            ?: subjectObj?.optJSONArray("seasons")
+        val seasons = mutableListOf<SeasonInfo>()
+        if (seasonsArr != null) {
+            for (i in 0 until seasonsArr.length()) {
+                val s = seasonsArr.optJSONObject(i) ?: continue
+                val seNum = s.optInt("se", s.optInt("season", i + 1))
+                val maxEp = s.optInt("maxEp", s.optInt("episode_count", 0))
+                val resArr = s.optJSONArray("resolutions")
+                val resList = buildList {
+                    if (resArr != null) {
+                        for (r in 0 until resArr.length()) {
+                            val ro = resArr.optJSONObject(r) ?: continue
+                            add(
+                                SeasonResolution(
+                                    resolution = ro.optInt("resolution", 0),
+                                    epNum = ro.optInt("epNum", maxEp)
+                                )
+                            )
+                        }
+                    }
+                }
+                if (maxEp > 0) {
+                    seasons.add(SeasonInfo(season = seNum, episodeCount = maxEp, resolutions = resList.ifEmpty { null }))
+                }
+            }
+        }
+        if (seasons.isEmpty()) {
+            val ugcFirst = runCatching {
+                makeOfficialRequest("GET", "/wefeed-mobile-bff/ugc/video/first-by-subject", mapOf("subjectId" to subjectId))
+            }.getOrNull()
+            val videoNum = ugcFirst?.optJSONObject("data")
+                ?.optJSONObject("belongToCollection")
+                ?.optInt("videoNum", 0) ?: 0
+            if (videoNum > 0) {
+                seasons.add(SeasonInfo(season = 1, episodeCount = videoNum))
+            }
+        }
+        EpisodesResponse(subjectId = subjectId, seasons = seasons)
+    }
+
+    suspend fun getHomeFeedNative(): HomeFeed? = withContext(Dispatchers.IO) {
+        val respJson = runCatching {
+            makeH5GetRequest("/wefeed-h5-bff/web/home", emptyMap())
+        }.getOrNull() ?: runCatching {
+            makeOfficialRequest("GET", "/wefeed-mobile-bff/home")
+        }.getOrNull() ?: return@withContext null
+
+        val data = respJson.optJSONObject("data") ?: return@withContext null
+        val opList = data.optJSONArray("operatingList") ?: return@withContext null
+
+        val heroItems = mutableListOf<MediaSummary>()
+        val sections = mutableListOf<HomeFeedSection>()
+
+        for (i in 0 until opList.length()) {
+            val op = opList.optJSONObject(i) ?: continue
+            val bannerItems = op.optJSONObject("banner")?.optJSONArray("items")
+            if (bannerItems != null) {
+                for (bIdx in 0 until bannerItems.length()) {
+                    val b = bannerItems.optJSONObject(bIdx) ?: continue
+                    val sub = b.optJSONObject("subject")
+                    val sid = b.optString("subjectId")
+                        .takeIf { it.isNotBlank() && it != "0" }
+                        ?: sub?.optString("subjectId")?.takeIf { it.isNotBlank() && it != "0" }
+                        ?: continue
+                    val cover = sub?.optJSONObject("cover")?.optString("url")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: b.optJSONObject("image")?.optString("url").orEmpty()
+                    val backdrop = b.optJSONObject("image")?.optString("url")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: cover
+                    val bType = b.optInt("subjectType", sub?.optInt("subjectType", 1) ?: 1)
+                    heroItems.add(
+                        MediaSummary(
+                            subjectId = sid,
+                            title = sub?.optString("title")?.takeIf { it.isNotBlank() } ?: b.optString("title"),
+                            posterUrl = cover,
+                            backdropUrl = backdrop,
+                            rating = sub?.optString("imdbRatingValue")?.takeUnless { it == "null" || it == "0" }.orEmpty(),
+                            year = sub?.optString("releaseDate")?.take(4).orEmpty(),
+                            isSeries = bType == 2,
+                            genre = sub?.optString("genre")?.takeUnless { it == "null" }.orEmpty(),
+                            detailPath = b.optString("detailPath").takeIf { it.isNotBlank() && it != "null" }
+                                ?: sub?.optString("detailPath")?.takeIf { it.isNotBlank() && it != "null" },
+                            description = sub?.optString("description")?.takeUnless { it == "null" }.orEmpty()
+                        )
+                    )
+                }
+            }
+
+            val subjectsArr = op.optJSONArray("subjects")
+            val opTitle = op.optString("title").trim()
+            if (subjectsArr != null && opTitle.isNotBlank()) {
+                val mapped = parseSummaryArray(subjectsArr)
+                if (mapped.isNotEmpty()) {
+                    sections.add(HomeFeedSection(title = opTitle, items = mapped))
+                }
+            }
+        }
+
+        val feed = HomeFeed(heroItems = heroItems.distinctBy { it.subjectId }, sections = sections)
+        feed.takeIf { it.heroItems.isNotEmpty() || it.sections.isNotEmpty() }
+    }
+
+    suspend fun getCatalogPageNative(
+        isSeries: Boolean,
+        page: Int = 1,
+        perPage: Int = 24
+    ): List<MediaSummary> = withContext(Dispatchers.IO) {
+        val subjectType = if (isSeries) "2" else "1"
+        val trendingJson = runCatching {
+            makeH5GetRequest(
+                "/wefeed-h5-bff/web/subject/trending",
+                mapOf(
+                    "page" to page.toString(),
+                    "perPage" to perPage.toString(),
+                    "subjectType" to subjectType
+                )
+            )
+        }.getOrNull() ?: runCatching {
+            makeH5PostRequest(
+                "/wefeed-h5-bff/web/subject/trending",
+                JSONObject().apply {
+                    put("page", page)
+                    put("perPage", perPage)
+                    put("subjectType", if (isSeries) 2 else 1)
+                }.toString()
+            )
+        }.getOrNull()
+
+        val data = trendingJson?.optJSONObject("data")
+        val arr = data?.optJSONArray("subjectList")
+            ?: data?.optJSONArray("items")
+            ?: data?.optJSONArray("list")
+        val parsed = parseSummaryArray(arr)
+        val typeMatched = parsed.filter { it.isSeries == isSeries }
+        if (typeMatched.isNotEmpty()) return@withContext typeMatched
+        if (parsed.isNotEmpty()) return@withContext parsed
+
+        if (page == 1) {
+            val home = getHomeFeedNative()
+            val fromHome = home?.sections?.flatMap { it.items }?.distinctBy { it.subjectId }.orEmpty()
+            val homeMatched = fromHome.filter { it.isSeries == isSeries }
+            if (homeMatched.isNotEmpty()) return@withContext homeMatched.take(perPage)
+        }
+
+        emptyList()
+    }
+
+    suspend fun getVlcSourcesNative(
+        subjectId: String,
+        season: Int,
+        episode: Int
+    ): VlcSourcesResponse = withContext(Dispatchers.IO) {
+        val streams = resolveStreams(subjectId, season, episode)
+        val normalized = streams.map { s ->
+            NormalizedStreamSource(
+                source = s.source,
+                format = s.format,
+                quality = s.quality,
+                qualityValue = s.qualityValue,
+                resolutionTag = s.resolutionTag,
+                url = s.url,
+                sizeMb = s.sizeMb,
+                codec = s.codec,
+                durationSec = s.durationSec,
+                cookie = s.cookie,
+                headers = s.headers,
+                formatFamily = s.format,
+                codecFamily = s.codec,
+                directPlayback = !s.isHls && !s.isDash
+            )
+        }
+        VlcSourcesResponse(
+            subjectId = subjectId,
+            season = season,
+            episode = episode,
+            count = normalized.size,
+            sources = normalized,
+            note = "Resolved directly via CineStream Native CDN endpoints"
+        )
+    }
+
+    suspend fun getDiagnosticsNative(
+        subjectId: String,
+        season: Int,
+        episode: Int
+    ): DiagnosticsResponse = withContext(Dispatchers.IO) {
+        val streams = resolveStreams(subjectId, season, episode).take(4)
+        val results = streams.mapIndexed { idx, s ->
+            val u = s.url.orEmpty()
+            val reqBuilder = Request.Builder()
+                .url(u)
+                .get()
+                .header("Range", "bytes=0-1")
+            s.headers?.forEach { (k, v) -> reqBuilder.header(k, v) }
+            runCatching {
+                MovieBoxApiClient.streamingOkHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    DiagnosticResult(
+                        index = idx + 1,
+                        quality = s.normalizedQualityLabel,
+                        format = s.format,
+                        codec = s.codec,
+                        host = s.cdnHost,
+                        status = resp.code,
+                        contentType = resp.header("Content-Type"),
+                        acceptRanges = resp.header("Accept-Ranges"),
+                        rangeSupported = resp.code == 206 || resp.header("Accept-Ranges")?.contains("bytes", true) == true,
+                        cors = resp.header("Access-Control-Allow-Origin"),
+                        playableCandidate = resp.isSuccessful || resp.code == 206
+                    )
+                }
+            }.getOrElse { err ->
+                DiagnosticResult(
+                    index = idx + 1,
+                    quality = s.normalizedQualityLabel,
+                    format = s.format,
+                    codec = s.codec,
+                    host = s.cdnHost,
+                    playableCandidate = false,
+                    error = err.localizedMessage ?: "Probe failed"
+                )
+            }
+        }
+        DiagnosticsResponse(
+            subjectId = subjectId,
+            season = season,
+            episode = episode,
+            checked = results.size,
+            results = results,
+            note = "Probed directly against CineStream CDN nodes"
+        )
+    }
+
+    suspend fun checkNativeHealth(): HealthResponse = withContext(Dispatchers.IO) {
+        val h5Ok = runCatching { makeH5GetRequest("/wefeed-h5-bff/web/home", emptyMap()) != null }.getOrDefault(false)
+        val mobileOk = runCatching {
+            val token = cachedGuestToken ?: bootstrapGuestToken()
+            !token.isNullOrBlank()
+        }.getOrDefault(false)
+
+        if (!h5Ok && !mobileOk) {
+            throw java.net.ConnectException("Unable to reach direct CineStream CDN/BFF endpoints")
+        }
+        HealthResponse(
+            status = if (h5Ok && mobileOk) "ok" else "degraded",
+            service = "CineStream Direct Native",
+            version = "4.0",
+            features = listOfNotNull(
+                if (h5Ok) "h5-web-bff" else null,
+                if (mobileOk) "mobile-signed-bff" else null,
+                "anilist-graphql",
+                "tmdb-discovery"
+            )
+        )
+    }
+
+    private fun parseSummaryArray(arr: JSONArray?): List<MediaSummary> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<MediaSummary>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val sid = obj.optString("subjectId")
+                .ifBlank { obj.optString("subject_id") }
+                .ifBlank { obj.optLong("subjectId", 0L).takeIf { it > 0L }?.toString().orEmpty() }
+            val title = obj.optString("title").trim()
+            if (sid.isBlank() || title.isBlank()) continue
+
+            val coverUrl = obj.optJSONObject("cover")?.optString("url")
+                ?.takeIf { it.isNotBlank() }
+                ?: obj.optString("cover").takeIf { it.startsWith("http") }.orEmpty()
+            val subjectType = obj.optInt("subjectType", obj.optInt("subject_type", 1))
+            val isSeries = subjectType == 2 ||
+                obj.optString("type").equals("Series", ignoreCase = true)
+            val rating = obj.optString("imdbRatingValue")
+                .ifBlank { obj.optString("imdb_rating") }
+                .takeUnless { it == "null" || it == "0" || it == "0.0" }
+                .orEmpty()
+            val releaseDate = obj.optString("releaseDate")
+                .ifBlank { obj.optString("release_date") }
+                .takeUnless { it == "null" }
+                .orEmpty()
+
+            out.add(
+                MediaSummary(
+                    subjectId = sid,
+                    title = title,
+                    posterUrl = coverUrl,
+                    backdropUrl = coverUrl,
+                    rating = rating,
+                    year = releaseDate.take(4),
+                    isSeries = isSeries,
+                    genre = obj.optString("genre").takeUnless { it == "null" }.orEmpty(),
+                    detailPath = obj.optString("detailPath")
+                        .ifBlank { obj.optString("detail_path") }
+                        .takeIf { it.isNotBlank() && it != "null" },
+                    description = obj.optString("description").takeUnless { it == "null" }.orEmpty()
+                )
+            )
+        }
+        return out.distinctBy { it.subjectId }
+    }
+
+    private fun extractUgcResources(
+        resources: JSONArray,
+        sourceLabel: String,
+        onFound: (StreamSource) -> Unit
+    ) {
+        for (i in 0 until resources.length()) {
+            val res = resources.optJSONObject(i) ?: continue
+            val rUrl = res.optString("url")
+            if (rUrl.isBlank() || isDummyUrl(rUrl)) continue
+
+            val rawRes = res.optString("resolutions")
+                .ifBlank { res.optString("resolution") }
+                .ifBlank { res.optString("quality") }
+                .ifBlank { res.optString("definition") }
+            val qVal = parseResolution(rawRes, rUrl, fallback = 720)
+            val durSec = res.optInt("duration", 0).takeIf { it > 0 }
+            val sizeMb = parseSizeMb(res.optString("size"))
+            onFound(
+                StreamSource(
+                    source = sourceLabel,
+                    format = detectFormat(rUrl, res.optString("format")),
+                    quality = "${qVal}p",
+                    qualityValue = qVal,
+                    resolutionTag = qVal.toString(),
+                    url = rUrl,
+                    sizeMb = sizeMb,
+                    codec = res.optString("codecName").ifBlank {
+                        if (rUrl.contains("h265", ignoreCase = true)) "hevc" else "h264"
+                    },
+                    durationSec = durSec,
+                    cookie = res.optString("signCookie").takeIf { it.isNotBlank() },
+                    headers = mapOf("User-Agent" to EXO_NATIVE_UA)
+                )
+            )
+        }
+    }
+
+    private fun sniffConfigUrl(linkUrl: String, subjectId: String): String? {
+        val sniffJson = runCatching {
+            makeOfficialRequest(
+                "GET",
+                "/wefeed-mobile-bff/sniff/config",
+                mapOf("linkUrl" to linkUrl, "subjectId" to subjectId)
+            )
+        }.getOrNull()
+        return sniffJson?.optJSONObject("data")?.optString("downloadUrl")?.takeIf { it.isNotBlank() }
+    }
+
+    private fun decodeUrlPrefixCookie(cookie: String): String? {
+        if (!cookie.contains("urlprefix=")) return null
+        return try {
+            val start = cookie.indexOf("urlprefix=") + "urlprefix=".length
+            val endCandidates = listOf(cookie.indexOf(':', start), cookie.indexOf(';', start)).filter { it != -1 }
+            val end = endCandidates.minOrNull() ?: cookie.length
+            var base64Str = cookie.substring(start, end)
+            val pad = (4 - base64Str.length % 4) % 4
+            base64Str += "=".repeat(pad)
+            val decoded = String(Base64.decode(base64Str, Base64.DEFAULT), Charsets.UTF_8)
+            if (decoded.endsWith("/")) "${decoded}index.m3u8" else "${decoded}/index.m3u8"
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun makeOfficialRequest(
+        method: String,
+        endpoint: String,
+        queryParams: Map<String, String> = emptyMap(),
+        bodyString: String = "",
+        allowRetryOn401: Boolean = true
+    ): JSONObject? {
+        val urlBuilder = "$NATIVE_API_BASE$endpoint".toHttpUrl().newBuilder()
+        if (!queryParams.containsKey("host")) {
+            urlBuilder.addQueryParameter("host", "api.inmoviebox.com")
+        }
+        queryParams.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
+        val httpUrl = urlBuilder.build()
+
+        var token = cachedGuestToken ?: prefs.getString("visitor_token", null)
+        if (endpoint != VISITOR_LOGIN_ENDPOINT && (token.isNullOrBlank() || isJwtExpired(token))) {
+            token = bootstrapGuestToken()
+        }
+
+        val responsePair = executeSignedCall(method, httpUrl, bodyString, token)
+        val rawBody = responsePair.second
+        if (allowRetryOn401 && endpoint != VISITOR_LOGIN_ENDPOINT &&
+            (responsePair.first == 401 || rawBody.contains("JWT token has expired") || rawBody.contains("\"code\":401"))
+        ) {
+            cachedGuestToken = null
+            prefs.edit().remove("visitor_token").apply()
+            val freshToken = bootstrapGuestToken()
+            if (!freshToken.isNullOrBlank()) {
+                val retryPair = executeSignedCall(method, httpUrl, bodyString, freshToken)
+                return runCatching { JSONObject(retryPair.second) }.getOrNull()
+            }
+        }
+        return runCatching { JSONObject(rawBody) }.getOrNull()
+    }
+
+    private fun executeSignedCall(
+        method: String,
+        httpUrl: okhttp3.HttpUrl,
+        bodyString: String,
+        token: String?
+    ): Pair<Int, String> {
+        val timestamp = System.currentTimeMillis().toString()
+        val clientToken = "$timestamp,${md5(timestamp.reversed())}"
+        val sortedQuery = httpUrl.queryParameterNames.sorted().joinToString("&") { name ->
+            "$name=${httpUrl.queryParameter(name).orEmpty()}"
+        }
+        val bodyBytes = bodyString.toByteArray(Charsets.UTF_8)
+        val actualBodyLen = if (bodyString.isNotEmpty()) bodyBytes.size.toString() else ""
+        val bodyHash = if (bodyString.isNotEmpty()) {
+            md5Bytes(bodyBytes.copyOfRange(0, minOf(bodyBytes.size, 102400)))
+        } else ""
+
+        val canonicalPathAndQuery = httpUrl.encodedPath + if (sortedQuery.isNotEmpty()) "?$sortedQuery" else ""
+        val accept = "application/json"
+        val contentType = "application/json;charset=UTF-8"
+        val canonical = "$method\n$accept\n$contentType\n$actualBodyLen\n$timestamp\n$bodyHash\n$canonicalPathAndQuery"
+
+        val keyBytes = Base64.decode(SECRET_KEY_B64, Base64.DEFAULT)
+        val sigDigest = hmacMd5(keyBytes, canonical.toByteArray(Charsets.UTF_8))
+        val signatureHeader = "$timestamp|2|${Base64.encodeToString(sigDigest, Base64.NO_WRAP)}"
+
+        val clientInfoJson = JSONObject().apply {
+            put("package_name", "com.community.oneroom")
+            put("version_name", "4.0.02")
+            put("version_code", 50020126)
+            put("os", "android")
+            put("os_version", "14")
+            put("install_ch", "ps")
+            put("device_id", getDeviceId())
+            put("install_store", "ps")
+            put("gaid", "")
+            put("brand", "Google")
+            put("model", "Pixel 6")
+            put("system_language", "en")
+            put("net", "wifi")
+            put("region", "IN")
+            put("timezone", "Asia/Kolkata")
+            put("sp_code", "404")
+        }.toString()
+
+        val reqBody = if (method == "POST" || method == "PUT") {
+            bodyBytes.toRequestBody(null)
+        } else null
+
+        val builder = Request.Builder()
+            .url(httpUrl)
+            .method(method, reqBody)
+            .header("User-Agent", NATIVE_API_UA)
+            .header("Accept", accept)
+            .header("Accept-Language", "en-IN,hi-IN;q=0.9,en;q=0.8")
+            .header("Content-Type", contentType)
+            .header("X-Sign-Version", "2.0")
+            .header("appid", "4U01pxRu278GqCZKY9")
+            .header("region", "IN")
+            .header("lang", "en")
+            .header("os", "android")
+            .header("X-Timestamp", timestamp)
+            .header("Referer", "$NATIVE_API_BASE/")
+            .header("X-Client-Token", clientToken)
+            .header("x-tr-signature", signatureHeader)
+            .header("X-Play-Mode", "2")
+            .header("X-Client-Info", clientInfoJson)
+
+        if (!token.isNullOrBlank()) {
+            builder.header("Authorization", "Bearer $token")
+            builder.header("X-Client-Status", "0")
+        } else {
+            builder.header("X-Client-Status", "1")
+        }
+
+        MovieBoxApiClient.streamingOkHttpClient.newCall(builder.build()).execute().use { resp ->
+            val xUser = resp.header("x-user") ?: resp.header("X-User")
+            if (!xUser.isNullOrBlank()) {
+                runCatching {
+                    val refreshed = JSONObject(xUser).optString("token")
+                    if (refreshed.isNotBlank()) {
+                        cachedGuestToken = refreshed
+                        prefs.edit().putString("visitor_token", refreshed).apply()
+                    }
+                }
+            }
+            return resp.code to resp.body?.string().orEmpty()
+        }
+    }
+
+    private fun makeH5PostRequest(endpoint: String, bodyString: String): JSONObject? {
+        val url = "$H5_API_BASE$endpoint"
+        val reqBody = bodyString.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+        val req = Request.Builder()
+            .url(url)
+            .post(reqBody)
+            .header("User-Agent", H5_API_UA)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("Referer", "$H5_API_BASE/")
+            .header("Origin", H5_API_BASE)
+            .header("X-Client-Info", "{\"timezone\":\"Asia/Kolkata\"}")
+            .build()
+        return MovieBoxApiClient.streamingOkHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = resp.body?.string().orEmpty()
+            if (raw.isBlank()) null else runCatching { JSONObject(raw) }.getOrNull()
+        }
+    }
+
+    private fun makeH5GetRequest(endpoint: String, queryParams: Map<String, String>): JSONObject? {
+        val urlBuilder = "$H5_API_BASE$endpoint".toHttpUrl().newBuilder()
+        queryParams.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
+        val req = Request.Builder()
+            .url(urlBuilder.build())
+            .get()
+            .header("User-Agent", H5_API_UA)
+            .header("Accept", "application/json")
+            .header("Referer", "$H5_API_BASE/")
+            .header("Origin", H5_API_BASE)
+            .header("X-Client-Info", "{\"timezone\":\"Asia/Kolkata\"}")
+            .build()
+        return MovieBoxApiClient.streamingOkHttpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = resp.body?.string().orEmpty()
+            if (raw.isBlank()) null else runCatching { JSONObject(raw) }.getOrNull()
+        }
+    }
+
+    private fun bootstrapGuestToken(): String? {
+        val devId = getDeviceId()
+        val payload = JSONObject().apply {
+            put("device_id", devId)
+            put("deviceId", devId)
+        }.toString()
+        val respJson = runCatching {
+            makeOfficialRequest(
+                method = "POST",
+                endpoint = VISITOR_LOGIN_ENDPOINT,
+                bodyString = payload,
+                allowRetryOn401 = false
+            )
+        }.getOrNull()
+        val token = respJson?.optJSONObject("data")?.optString("token")?.takeIf { it.isNotBlank() }
+        if (token != null) {
+            cachedGuestToken = token
+            prefs.edit().putString("visitor_token", token).apply()
+        }
+        return token
+    }
+
+    private fun getDeviceId(): String {
+        val existing = prefs.getString("device_id", null)
+        if (!existing.isNullOrBlank()) return existing
+        val created = java.util.UUID.randomUUID().toString().replace("-", "")
+        prefs.edit().putString("device_id", created).apply()
+        return created
+    }
+
+    private fun isJwtExpired(jwt: String): Boolean {
+        return try {
+            val parts = jwt.split(".")
+            if (parts.size < 2) return true
+            val payload = String(
+                Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP),
+                Charsets.UTF_8
+            )
+            val exp = JSONObject(payload).optLong("exp", 0L)
+            exp > 0L && (exp * 1000L) <= (System.currentTimeMillis() + 60_000L)
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun isDummyUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("macdn.aoneroom.com") ||
+            lower.contains("please_update") ||
+            lower.contains("update_app") ||
+            lower.contains("b164fbfb43")
+    }
+
+    private fun parseResolution(raw: String, url: String, fallback: Int): Int {
+        val fromRaw = listOf(2160, 1440, 1080, 720, 480, 360, 240).firstOrNull { raw.contains(it.toString()) }
+            ?: raw.filter { it.isDigit() }.toIntOrNull()?.takeIf { it in 240..2160 }
+        if (fromRaw != null) return fromRaw
+        val lower = url.lowercase()
+        return when {
+            lower.contains("2160") || lower.contains("4k") -> 2160
+            lower.contains("1080") -> 1080
+            lower.contains("720") -> 720
+            lower.contains("480") -> 480
+            lower.contains("360") -> 360
+            else -> fallback
+        }
+    }
+
+    private fun parseSizeMb(rawSize: String): Double {
+        val bytes = rawSize.filter { it.isDigit() }.toLongOrNull() ?: return 0.0
+        if (bytes <= 0L) return 0.0
+        val mb = bytes.toDouble() / (1024.0 * 1024.0)
+        return kotlin.math.round(mb * 10.0) / 10.0
+    }
+
+    private fun detectFormat(url: String, apiFormat: String = ""): String {
+        val lower = url.lowercase()
+        return when {
+            lower.contains(".m3u8") -> "HLS"
+            lower.contains(".mpd") -> "DASH"
+            apiFormat.isNotBlank() -> apiFormat
+            else -> "MP4"
+        }
+    }
+
+    private fun md5(input: String): String = md5Bytes(input.toByteArray(Charsets.UTF_8))
+
+    private fun md5Bytes(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("MD5").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun hmacMd5(keyBytes: ByteArray, dataBytes: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacMD5")
+        mac.init(SecretKeySpec(keyBytes, "HmacMD5"))
+        return mac.doFinal(dataBytes)
+    }
+
+    companion object {
+        private const val NATIVE_API_BASE = "https://api.inmoviebox.com"
+        private const val H5_API_BASE = "https://h5.aoneroom.com"
+        private const val VISITOR_LOGIN_ENDPOINT = "/wefeed-mobile-bff/user-api/visitor-login"
+        private const val SECRET_KEY_B64 = "76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O"
+        private const val NATIVE_API_UA = "MovieBox/4.0.02 (Android 14; Pixel 6)"
+        private const val H5_API_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+        const val EXO_NATIVE_UA = "MovieBoxPro/16.2.1 (Android 14; com.community.mbox.in)"
+    }
+}

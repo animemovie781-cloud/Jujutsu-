@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">CineStream</string>
+    <string name="tagline">Cinema &amp; Anime, Unbound</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_movies">Movies</string>
+    <string name="nav_series">Series</string>
+    <string name="nav_search">Search</string>
+    <string name="nav_profile">Profile</string>
+    <string name="action_play">Play</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_watchlist_add">Watchlist</string>
+    <string name="action_watchlist_added">In Watchlist</string>
+    <string name="section_continue_watching">Continue Watching</string>
+    <string name="section_watchlist">My Watchlist</string>
+    <string name="search_placeholder">Search movies, series, anime…</string>
+    <string name="error_no_internet">No internet connection. Check your network and try again.</string>
+    <string name="error_timeout">Server took too long to respond. Tap retry.</string>
+    <string name="error_empty_search">No matching titles found.</string>
+    <string name="error_no_streams">No playable stream sources returned for this title.</string>
+</resources>

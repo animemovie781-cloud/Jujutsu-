@@ -1,0 +1,220 @@
+name: Build Android APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    name: Build CineStream APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-9.3.1-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', 'build.gradle.kts', 'app/build.gradle.kts', 'settings.gradle.kts') }}
+          restore-keys: |
+            gradle-9.3.1-${{ runner.os }}-
+
+      - name: Set up Android SDK (API 36.1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            SDK_ROOT="$HOME/android-sdk"
+            mkdir -p "$SDK_ROOT"
+          fi
+          sudo chown -R "$(id -u):$(id -g)" "$SDK_ROOT" || true
+
+          find_sdkmanager() {
+            if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+              echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+              return 0
+            fi
+            if [ -d "$SDK_ROOT/cmdline-tools" ]; then
+              local found
+              found="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f -executable 2>/dev/null | sort -V | tail -n 1 || true)"
+              if [ -n "$found" ] && [ -x "$found" ]; then
+                echo "$found"
+                return 0
+              fi
+            fi
+            return 1
+          }
+
+          SDK_MANAGER="$(find_sdkmanager || true)"
+          if [ -z "$SDK_MANAGER" ]; then
+            echo "cmdline-tools not found; downloading Android command-line tools..."
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdline-tools.zip
+            rm -rf /tmp/cmdline-tools-unpack "$SDK_ROOT/cmdline-tools/latest"
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-unpack
+            mv /tmp/cmdline-tools-unpack/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-tools-unpack
+            SDK_MANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDK_MANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          echo "Using sdkmanager: $SDK_MANAGER (SDK_ROOT=$SDK_ROOT)"
+          "$SDK_MANAGER" --version || true
+
+          set +o pipefail
+          (yes || true) | "$SDK_MANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+
+          if ! (yes || true) | "$SDK_MANAGER" --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "build-tools;36.0.0" \
+            "platforms;android-36" \
+            "platforms;android-36.1"; then
+            echo "Initial sdkmanager install failed; updating cmdline-tools;latest and retrying..."
+            (yes || true) | "$SDK_MANAGER" --sdk_root="$SDK_ROOT" "cmdline-tools;latest"
+            SDK_MANAGER="$(find_sdkmanager)"
+            (yes || true) | "$SDK_MANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+            (yes || true) | "$SDK_MANAGER" --sdk_root="$SDK_ROOT" \
+              "platform-tools" \
+              "build-tools;36.0.0" \
+              "platforms;android-36" \
+              "platforms;android-36.1"
+          fi
+          set -o pipefail
+
+          echo "Installed platforms:"
+          ls -la "$SDK_ROOT/platforms"
+          if [ ! -d "$SDK_ROOT/platforms/android-36.1" ]; then
+            echo "ERROR: platforms;android-36.1 was not installed!"
+            exit 1
+          fi
+          if [ ! -d "$SDK_ROOT/build-tools/36.0.0" ]; then
+            echo "ERROR: build-tools;36.0.0 was not installed!"
+            exit 1
+          fi
+
+      - name: Set up Gradle 9.3.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRADLE_HOME="$HOME/gradle-9.3.1"
+          if [ ! -x "$GRADLE_HOME/bin/gradle" ]; then
+            echo "Downloading Gradle 9.3.1..."
+            curl -fsSL "https://services.gradle.org/distributions/gradle-9.3.1-bin.zip" -o /tmp/gradle-9.3.1-bin.zip
+            rm -rf "$GRADLE_HOME"
+            unzip -q /tmp/gradle-9.3.1-bin.zip -d "$HOME"
+            rm -f /tmp/gradle-9.3.1-bin.zip
+          fi
+          echo "$GRADLE_HOME/bin" >> "$GITHUB_PATH"
+          "$GRADLE_HOME/bin/gradle" --version
+
+      - name: Prepare debug keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f debug.keystore
+          if [ -f debug.keystore.base64 ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+          fi
+          if [ ! -s debug.keystore ] || ! keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
+            rm -f debug.keystore
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -alias androiddebugkey \
+              -storepass android \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          keytool -list -keystore debug.keystore -storepass android >/dev/null
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle :app:assembleDebug \
+            --no-daemon \
+            --no-configuration-cache \
+            --max-workers=2 \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx2560m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
+          ls -lh app/build/outputs/apk/debug/
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineStream-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Check release signing secrets
+        id: release_signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PW: ${{ secrets.STORE_PASSWORD }}
+          KEY_PW: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PW" ] && [ -n "$KEY_PW" ]; then
+            echo "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "${{ github.workspace }}/my-upload-key.jks"
+            if keytool -list -keystore "${{ github.workspace }}/my-upload-key.jks" -storepass "$STORE_PW" -alias upload >/dev/null 2>&1; then
+              echo "ready=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "WARNING: Release keystore secrets are present, but alias 'upload' or store password could not be verified. Skipping release build."
+              rm -f "${{ github.workspace }}/my-upload-key.jks"
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Release APK (when signing secrets configured)
+        if: steps.release_signing.outputs.ready == 'true'
+        shell: bash
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          gradle :app:assembleRelease \
+            --no-daemon \
+            --no-configuration-cache \
+            --max-workers=2 \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx2560m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
+
+      - name: Upload Release APK artifact
+        if: steps.release_signing.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineStream-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Run Unit & Robolectric Tests
+        continue-on-error: true
+        shell: bash
+        run: |
+          gradle :app:testDebugUnitTest \
+            --no-daemon \
+            --no-configuration-cache \
+            --max-workers=2 \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx2560m -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"

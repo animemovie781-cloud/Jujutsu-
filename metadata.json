@@ -1,0 +1,6 @@
+{
+  "name": "CineStream",
+  "description": "Native Android movie, series, and anime streaming app powered by MovieBox API and Media3 ExoPlayer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

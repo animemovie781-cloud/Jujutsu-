@@ -1,0 +1,1351 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.CineStreamDatabase
+import com.example.data.local.DownloadItemEntity
+import com.example.data.local.SearchHistoryEntity
+import com.example.data.local.UserPreferenceEntity
+import com.example.data.local.WatchHistoryEntity
+import com.example.data.local.WatchlistEntity
+import com.example.download.DownloadEngine
+import com.example.data.model.CaptionTrack
+import com.example.data.model.CatalogSourceMode
+import com.example.data.model.DetailResponse
+import com.example.data.model.DiagnosticsResponse
+import com.example.data.model.DubOption
+import com.example.data.model.EpisodesResponse
+import com.example.data.model.GenreSheetState
+import com.example.data.model.HealthResponse
+import com.example.data.model.HomeFeed
+import com.example.data.model.MediaSummary
+import com.example.data.model.NormalizedStreamSource
+import com.example.data.model.ProviderCatalogState
+import com.example.data.model.ProviderMediaFilter
+import com.example.data.model.ProviderSortOption
+import com.example.data.model.ScheduleSheetState
+import com.example.data.model.StreamSource
+import com.example.data.model.StreamingServiceItem
+import com.example.data.model.SuggestItem
+import com.example.data.network.MovieBoxApiClient
+import com.example.data.preferences.AppSettings
+import com.example.data.preferences.SettingsDataStore
+import com.example.data.repository.ApiResult
+import com.example.data.repository.ErrorKind
+import com.example.data.repository.MovieBoxRepository
+import com.example.player.SubtitleDelayProcessor
+import com.example.player.VideoCacheManager
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class CatalogState(
+    val items: List<MediaSummary> = emptyList(),
+    val page: Int = 1,
+    val sort: String = "RECOMMEND",
+    val isLoadingInitial: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val hasMore: Boolean = true,
+    val error: ApiResult.Error? = null
+)
+
+data class SearchUiState(
+    val query: String = "",
+    val suggestions: List<SuggestItem> = emptyList(),
+    val isSuggestLoading: Boolean = false,
+    val results: List<MediaSummary> = emptyList(),
+    val page: Int = 1,
+    val isSearching: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val hasMore: Boolean = false,
+    val hasSearched: Boolean = false,
+    val error: ApiResult.Error? = null
+)
+
+data class DetailUiState(
+    val subjectId: String = "",
+    val playableSubjectId: String? = null,
+    val isResolvingStreamSource: Boolean = false,
+    val streamMatchNotFound: Boolean = false,
+    val detailState: ApiResult<DetailResponse> = ApiResult.Loading,
+    val episodesState: ApiResult<EpisodesResponse>? = null,
+    val selectedSeason: Int = 1,
+    val selectedDubSubjectId: String? = null,
+    val resumeHistory: WatchHistoryEntity? = null
+)
+
+data class PlayerUiState(
+    val rootSubjectId: String = "",
+    val activeStreamSubjectId: String = "",
+    val title: String = "",
+    val posterUrl: String = "",
+    val isSeries: Boolean = false,
+    val season: Int = 0,
+    val episode: Int = 0,
+    val detailPath: String? = null,
+    val totalEpisodesInSeason: Int = 0,
+    val availableSeasons: List<Int> = emptyList(),
+    val seasonEpisodeCounts: Map<Int, Int> = emptyMap(),
+    val availableDubs: List<DubOption> = emptyList(),
+    val isLoadingStreams: Boolean = false,
+    val streamError: ApiResult.Error? = null,
+    val streams: List<StreamSource> = emptyList(),
+    val selectedStream: StreamSource? = null,
+    val captions: List<CaptionTrack> = emptyList(),
+    val selectedCaption: CaptionTrack? = null,
+    val preparedSubtitleUri: Uri? = null,
+    val preparedSubtitleIsVtt: Boolean = false,
+    val subtitleErrorMessage: String? = null,
+    val subtitleDelayMs: Long = 0L,
+    val playbackSpeed: Float = 1.0f,
+    val resumePositionMs: Long = 0L,
+    val diagnosticsState: ApiResult<DiagnosticsResponse>? = null,
+    val vlcSources: List<NormalizedStreamSource> = emptyList(),
+    val vlcError: String? = null
+)
+
+@OptIn(FlowPreview::class)
+class MovieBoxViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val database = CineStreamDatabase.getInstance(application)
+    val settingsStore = SettingsDataStore(application)
+    val repository = MovieBoxRepository(
+        api = MovieBoxApiClient.service,
+        dao = database.cineStreamDao(),
+        appContext = application
+    )
+
+    val appSettings: StateFlow<AppSettings> = settingsStore.settingsFlow.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = AppSettings()
+    )
+
+    val watchlist: StateFlow<List<WatchlistEntity>> = repository.observeWatchlist().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val watchHistory: StateFlow<List<WatchHistoryEntity>> = repository.observeWatchHistory().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val searchHistory: StateFlow<List<SearchHistoryEntity>> = repository.observeSearchHistory().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    private val downloadEngine = DownloadEngine(
+        appContext = application,
+        dao = database.cineStreamDao(),
+        repository = repository,
+        settingsStore = settingsStore
+    )
+
+    val downloads: StateFlow<List<DownloadItemEntity>> = repository.observeDownloads().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    private val _homeState = MutableStateFlow<ApiResult<HomeFeed>>(ApiResult.Loading)
+    val homeState: StateFlow<ApiResult<HomeFeed>> = _homeState.asStateFlow()
+
+    private val _catalogSourceMode = MutableStateFlow(CatalogSourceMode.ANIME)
+    val catalogSourceMode: StateFlow<CatalogSourceMode> = _catalogSourceMode.asStateFlow()
+
+    private val _streamingServices = MutableStateFlow<List<StreamingServiceItem>>(emptyList())
+    val streamingServices: StateFlow<List<StreamingServiceItem>> = _streamingServices.asStateFlow()
+
+    private val _providerCatalogState = MutableStateFlow(ProviderCatalogState())
+    val providerCatalogState: StateFlow<ProviderCatalogState> = _providerCatalogState.asStateFlow()
+
+    private val _scheduleSheetState = MutableStateFlow(ScheduleSheetState())
+    val scheduleSheetState: StateFlow<ScheduleSheetState> = _scheduleSheetState.asStateFlow()
+
+    private val _genreSheetState = MutableStateFlow(GenreSheetState())
+    val genreSheetState: StateFlow<GenreSheetState> = _genreSheetState.asStateFlow()
+
+    private val _resolvingTitle = MutableStateFlow<String?>(null)
+    val resolvingTitle: StateFlow<String?> = _resolvingTitle.asStateFlow()
+
+    private val _moviesState = MutableStateFlow(CatalogState())
+    val moviesState: StateFlow<CatalogState> = _moviesState.asStateFlow()
+
+    private val _seriesState = MutableStateFlow(CatalogState())
+    val seriesState: StateFlow<CatalogState> = _seriesState.asStateFlow()
+
+    private val _searchState = MutableStateFlow(SearchUiState())
+    val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
+
+    private val _detailState = MutableStateFlow(DetailUiState())
+    val detailState: StateFlow<DetailUiState> = _detailState.asStateFlow()
+
+    private val _playerState = MutableStateFlow(PlayerUiState())
+    val playerState: StateFlow<PlayerUiState> = _playerState.asStateFlow()
+
+    private val _healthState = MutableStateFlow<ApiResult<HealthResponse>?>(null)
+    val healthState: StateFlow<ApiResult<HealthResponse>?> = _healthState.asStateFlow()
+
+    private val suggestQueryFlow = MutableStateFlow("")
+    private var detailJob: Job? = null
+    private var streamJob: Job? = null
+    private var subtitleJob: Job? = null
+    private val failedStreamUrlsInSession = mutableSetOf<String>()
+    private val failedHostsInSession = mutableSetOf<String>()
+
+    init {
+        loadHome()
+        loadStreamingServices()
+        loadMoviesInitial()
+        loadSeriesInitial()
+        observeDebouncedSuggestions()
+    }
+
+    private fun observeDebouncedSuggestions() {
+        viewModelScope.launch {
+            suggestQueryFlow
+                .debounce(320)
+                .distinctUntilChanged()
+                .collectLatest { q ->
+                    if (q.trim().length < 2) {
+                        _searchState.update { it.copy(suggestions = emptyList(), isSuggestLoading = false) }
+                        return@collectLatest
+                    }
+                    _searchState.update { it.copy(isSuggestLoading = true) }
+                    when (val res = repository.searchSuggest(q.trim())) {
+                        is ApiResult.Success -> _searchState.update {
+                            it.copy(suggestions = res.data, isSuggestLoading = false)
+                        }
+                        else -> _searchState.update { it.copy(isSuggestLoading = false) }
+                    }
+                }
+        }
+    }
+
+    // ---------- Home & Zangetsu Discovery ----------
+    fun loadHome(forceRefresh: Boolean = false) {
+        viewModelScope.launch {
+            _homeState.value = ApiResult.Loading
+            _homeState.value = repository.getHomeFeedByMode(_catalogSourceMode.value, forceRefresh)
+        }
+    }
+
+    fun setCatalogSourceMode(mode: CatalogSourceMode) {
+        if (_catalogSourceMode.value == mode) return
+        _catalogSourceMode.value = mode
+        loadHome(forceRefresh = true)
+    }
+
+    fun loadStreamingServices(region: String = "IN") {
+        viewModelScope.launch {
+            val services = repository.getStreamingServices(region)
+            if (services.isNotEmpty()) {
+                _streamingServices.value = services
+            }
+        }
+    }
+
+    fun openStreamingProvider(service: StreamingServiceItem, region: String = "IN") {
+        viewModelScope.launch {
+            _providerCatalogState.value = ProviderCatalogState(
+                service = service,
+                isLoading = true,
+                currentPage = 1,
+                hasMore = true,
+                mediaFilter = ProviderMediaFilter.ALL,
+                sortOption = ProviderSortOption.POPULARITY
+            )
+            when (
+                val res = repository.discoverByStreamingProvider(
+                    providerId = service.providerId,
+                    region = region,
+                    page = 1,
+                    mediaFilter = ProviderMediaFilter.ALL,
+                    sortOption = ProviderSortOption.POPULARITY
+                )
+            ) {
+                is ApiResult.Success -> _providerCatalogState.update {
+                    it.copy(
+                        isLoading = false,
+                        items = res.data,
+                        currentPage = 1,
+                        hasMore = res.data.isNotEmpty(),
+                        errorMessage = if (res.data.isEmpty()) "No titles returned for ${service.name}." else null
+                    )
+                }
+                is ApiResult.Error -> _providerCatalogState.update {
+                    it.copy(
+                        isLoading = false,
+                        hasMore = false,
+                        errorMessage = res.message
+                    )
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun ensureStreamingProviderLoaded(providerId: Int, region: String = "IN") {
+        val current = _providerCatalogState.value
+        if (current.service?.providerId == providerId && (current.items.isNotEmpty() || current.isLoading)) {
+            return
+        }
+        viewModelScope.launch {
+            var services = _streamingServices.value
+            if (services.isEmpty()) {
+                services = repository.getStreamingServices(region)
+                if (services.isNotEmpty()) _streamingServices.value = services
+            }
+            val service = services.firstOrNull { it.providerId == providerId }
+                ?: StreamingServiceItem(
+                    providerId = providerId,
+                    name = "Streaming Service",
+                    logoUrl = "",
+                    priority = 999,
+                    brandColorHex = 0xFF1A1A22
+                )
+            openStreamingProvider(service, region)
+        }
+    }
+
+    fun updateStreamingProviderFilter(
+        mediaFilter: ProviderMediaFilter,
+        sortOption: ProviderSortOption,
+        region: String = "IN"
+    ) {
+        val service = _providerCatalogState.value.service ?: return
+        viewModelScope.launch {
+            _providerCatalogState.update {
+                it.copy(
+                    isLoading = true,
+                    isLoadingMore = false,
+                    items = emptyList(),
+                    currentPage = 1,
+                    hasMore = true,
+                    mediaFilter = mediaFilter,
+                    sortOption = sortOption,
+                    errorMessage = null
+                )
+            }
+            when (
+                val res = repository.discoverByStreamingProvider(
+                    providerId = service.providerId,
+                    region = region,
+                    page = 1,
+                    mediaFilter = mediaFilter,
+                    sortOption = sortOption
+                )
+            ) {
+                is ApiResult.Success -> _providerCatalogState.update {
+                    it.copy(
+                        isLoading = false,
+                        items = res.data,
+                        currentPage = 1,
+                        hasMore = res.data.isNotEmpty(),
+                        errorMessage = if (res.data.isEmpty()) "No matching titles for ${service.name}." else null
+                    )
+                }
+                is ApiResult.Error -> _providerCatalogState.update {
+                    it.copy(
+                        isLoading = false,
+                        hasMore = false,
+                        errorMessage = res.message
+                    )
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun loadMoreStreamingProvider(region: String = "IN") {
+        val current = _providerCatalogState.value
+        val service = current.service ?: return
+        if (current.isLoading || current.isLoadingMore || !current.hasMore) return
+
+        val nextPage = current.currentPage + 1
+        viewModelScope.launch {
+            _providerCatalogState.update { it.copy(isLoadingMore = true) }
+            when (
+                val res = repository.discoverByStreamingProvider(
+                    providerId = service.providerId,
+                    region = region,
+                    page = nextPage,
+                    mediaFilter = current.mediaFilter,
+                    sortOption = current.sortOption
+                )
+            ) {
+                is ApiResult.Success -> _providerCatalogState.update { state ->
+                    val merged = (state.items + res.data).distinctBy { it.subjectId }
+                    state.copy(
+                        isLoadingMore = false,
+                        items = merged,
+                        currentPage = nextPage,
+                        hasMore = res.data.isNotEmpty()
+                    )
+                }
+                is ApiResult.Error -> _providerCatalogState.update {
+                    it.copy(isLoadingMore = false, hasMore = false)
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun dismissStreamingProvider() {
+        _providerCatalogState.value = ProviderCatalogState()
+    }
+
+    fun openScheduleSheet() {
+        viewModelScope.launch {
+            _scheduleSheetState.value = ScheduleSheetState(isOpen = true, isLoading = true)
+            when (val res = repository.getAiringSchedule()) {
+                is ApiResult.Success -> _scheduleSheetState.value = ScheduleSheetState(
+                    isOpen = true,
+                    isLoading = false,
+                    items = res.data,
+                    errorMessage = if (res.data.isEmpty()) "No upcoming schedule items right now." else null
+                )
+                is ApiResult.Error -> _scheduleSheetState.value = ScheduleSheetState(
+                    isOpen = true,
+                    isLoading = false,
+                    errorMessage = res.message
+                )
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun dismissScheduleSheet() {
+        _scheduleSheetState.value = ScheduleSheetState()
+    }
+
+    fun openGenreSheet(initialGenre: String = "Action") {
+        _genreSheetState.value = GenreSheetState(isOpen = true, selectedGenre = initialGenre, isLoading = true)
+        selectGenre(initialGenre)
+    }
+
+    fun selectGenre(genre: String) {
+        viewModelScope.launch {
+            _genreSheetState.update { it.copy(isOpen = true, selectedGenre = genre, isLoading = true, errorMessage = null) }
+            when (val res = repository.discoverByGenre(genre, _catalogSourceMode.value)) {
+                is ApiResult.Success -> _genreSheetState.value = GenreSheetState(
+                    isOpen = true,
+                    selectedGenre = genre,
+                    isLoading = false,
+                    items = res.data,
+                    errorMessage = if (res.data.isEmpty()) "No titles found for $genre." else null
+                )
+                is ApiResult.Error -> _genreSheetState.value = GenreSheetState(
+                    isOpen = true,
+                    selectedGenre = genre,
+                    isLoading = false,
+                    errorMessage = res.message
+                )
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun dismissGenreSheet() {
+        _genreSheetState.value = GenreSheetState()
+    }
+
+    fun cacheSummary(item: MediaSummary) {
+        repository.cacheSummary(item)
+    }
+
+    fun resolveMediaItem(
+        item: MediaSummary,
+        onResolved: (String) -> Unit,
+        onFallbackSearch: (String) -> Unit
+    ) {
+        if (!item.subjectId.startsWith("tmdb:") && !item.subjectId.startsWith("anilist:")) {
+            onResolved(item.subjectId)
+            return
+        }
+        viewModelScope.launch {
+            _resolvingTitle.value = item.title
+            val resolvedId = repository.resolvePlayableSubjectId(item)
+            _resolvingTitle.value = null
+            if (!resolvedId.isNullOrBlank()) {
+                onResolved(resolvedId)
+            } else {
+                onSearchQueryChanged(item.title)
+                submitSearch(item.title)
+                onFallbackSearch(item.title)
+            }
+        }
+    }
+
+    // ---------- Movies Listing ----------
+    fun loadMoviesInitial(sort: String = _moviesState.value.sort) {
+        viewModelScope.launch {
+            _moviesState.update {
+                it.copy(isLoadingInitial = true, error = null, sort = sort, page = 1, items = emptyList(), hasMore = true)
+            }
+            when (val res = repository.getMoviesPage(page = 1, perPage = 24, sort = sort)) {
+                is ApiResult.Success -> _moviesState.update {
+                    it.copy(
+                        items = res.data,
+                        page = 1,
+                        isLoadingInitial = false,
+                        hasMore = res.data.size >= 24,
+                        error = null
+                    )
+                }
+                is ApiResult.Error -> _moviesState.update {
+                    it.copy(isLoadingInitial = false, error = res)
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun loadMoreMovies() {
+        val current = _moviesState.value
+        if (current.isLoadingInitial || current.isLoadingMore || !current.hasMore) return
+        val nextPage = current.page + 1
+        viewModelScope.launch {
+            _moviesState.update { it.copy(isLoadingMore = true, error = null) }
+            when (val res = repository.getMoviesPage(page = nextPage, perPage = 24, sort = current.sort)) {
+                is ApiResult.Success -> _moviesState.update {
+                    val combined = (it.items + res.data).distinctBy { m -> m.subjectId }
+                    it.copy(
+                        items = combined,
+                        page = nextPage,
+                        isLoadingMore = false,
+                        hasMore = res.data.size >= 24
+                    )
+                }
+                is ApiResult.Error -> _moviesState.update {
+                    it.copy(isLoadingMore = false, error = res)
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    // ---------- Series Listing ----------
+    fun loadSeriesInitial(sort: String = _seriesState.value.sort) {
+        viewModelScope.launch {
+            _seriesState.update {
+                it.copy(isLoadingInitial = true, error = null, sort = sort, page = 1, items = emptyList(), hasMore = true)
+            }
+            when (val res = repository.getSeriesPage(page = 1, perPage = 24, sort = sort)) {
+                is ApiResult.Success -> _seriesState.update {
+                    it.copy(
+                        items = res.data,
+                        page = 1,
+                        isLoadingInitial = false,
+                        hasMore = res.data.size >= 24,
+                        error = null
+                    )
+                }
+                is ApiResult.Error -> _seriesState.update {
+                    it.copy(isLoadingInitial = false, error = res)
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun loadMoreSeries() {
+        val current = _seriesState.value
+        if (current.isLoadingInitial || current.isLoadingMore || !current.hasMore) return
+        val nextPage = current.page + 1
+        viewModelScope.launch {
+            _seriesState.update { it.copy(isLoadingMore = true, error = null) }
+            when (val res = repository.getSeriesPage(page = nextPage, perPage = 24, sort = current.sort)) {
+                is ApiResult.Success -> _seriesState.update {
+                    val combined = (it.items + res.data).distinctBy { m -> m.subjectId }
+                    it.copy(
+                        items = combined,
+                        page = nextPage,
+                        isLoadingMore = false,
+                        hasMore = res.data.size >= 24
+                    )
+                }
+                is ApiResult.Error -> _seriesState.update {
+                    it.copy(isLoadingMore = false, error = res)
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    // ---------- Search ----------
+    fun onSearchQueryChanged(query: String) {
+        _searchState.update { it.copy(query = query) }
+        suggestQueryFlow.value = query
+        if (query.isBlank()) {
+            _searchState.update {
+                it.copy(suggestions = emptyList(), results = emptyList(), hasSearched = false, error = null)
+            }
+        }
+    }
+
+    fun submitSearch(queryOverride: String? = null) {
+        val q = (queryOverride ?: _searchState.value.query).trim()
+        if (q.isEmpty()) return
+        viewModelScope.launch {
+            repository.saveSearchQuery(q)
+            _searchState.update {
+                it.copy(
+                    query = q,
+                    suggestions = emptyList(),
+                    isSearching = true,
+                    hasSearched = true,
+                    page = 1,
+                    error = null
+                )
+            }
+            when (val res = repository.search(q, page = 1, perPage = 20)) {
+                is ApiResult.Success -> _searchState.update {
+                    it.copy(
+                        results = res.data,
+                        page = 1,
+                        isSearching = false,
+                        hasMore = res.data.size >= 20,
+                        error = null
+                    )
+                }
+                is ApiResult.Error -> _searchState.update {
+                    it.copy(isSearching = false, results = emptyList(), error = res)
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun loadMoreSearchResults() {
+        val current = _searchState.value
+        if (current.isSearching || current.isLoadingMore || !current.hasMore || current.query.isBlank()) return
+        val nextPage = current.page + 1
+        viewModelScope.launch {
+            _searchState.update { it.copy(isLoadingMore = true, error = null) }
+            when (val res = repository.search(current.query.trim(), page = nextPage, perPage = 20)) {
+                is ApiResult.Success -> _searchState.update {
+                    val combined = (it.results + res.data).distinctBy { m -> m.subjectId }
+                    it.copy(
+                        results = combined,
+                        page = nextPage,
+                        isLoadingMore = false,
+                        hasMore = res.data.size >= 20
+                    )
+                }
+                is ApiResult.Error -> _searchState.update {
+                    it.copy(isLoadingMore = false, error = res)
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun deleteSearchQuery(query: String) {
+        viewModelScope.launch { repository.deleteSearchQuery(query) }
+    }
+
+    fun clearSearchHistory() {
+        viewModelScope.launch { repository.clearSearchHistory() }
+    }
+
+    // ---------- Details & Episodes ----------
+    fun loadDetail(subjectId: String, forceRefresh: Boolean = false) {
+        detailJob?.cancel()
+        detailJob = viewModelScope.launch {
+            val isExternal = subjectId.startsWith("anilist:") || subjectId.startsWith("tmdb:")
+            _detailState.value = DetailUiState(
+                subjectId = subjectId,
+                playableSubjectId = if (isExternal) null else subjectId,
+                isResolvingStreamSource = isExternal,
+                streamMatchNotFound = false,
+                detailState = ApiResult.Loading,
+                episodesState = null
+            )
+
+            val detailRes = repository.getDetail(subjectId, forceRefresh)
+            val cachedSummary = repository.getCachedSummary(subjectId)
+
+            _detailState.update {
+                it.copy(detailState = detailRes)
+            }
+
+            if (detailRes !is ApiResult.Success) {
+                _detailState.update { it.copy(isResolvingStreamSource = false) }
+                return@launch
+            }
+
+            // Show AniList / TMDB seasons & episodes right away so Seasons & Episodes never stays blank
+            if (isExternal && detailRes.data.isSeries) {
+                _detailState.update { it.copy(episodesState = ApiResult.Loading) }
+                val metaEpRes = repository.getEpisodes(subjectId, forceRefresh)
+                if (metaEpRes is ApiResult.Success && metaEpRes.data.seasons.isNotEmpty()) {
+                    val firstMetaSeason = metaEpRes.data.seasons.first().season
+                    _detailState.update {
+                        it.copy(episodesState = metaEpRes, selectedSeason = firstMetaSeason)
+                    }
+                }
+            }
+
+            val targetSubjectId = if (isExternal) {
+                val detail = detailRes.data
+                val matcherSummary = cachedSummary ?: MediaSummary(
+                    subjectId = subjectId,
+                    title = detail.title.orEmpty(),
+                    posterUrl = detail.cover.orEmpty(),
+                    year = detail.releaseDate?.take(4).orEmpty(),
+                    isSeries = detail.isSeries
+                )
+                val resolved = repository.resolvePlayableSubjectId(matcherSummary)
+                _detailState.update {
+                    it.copy(
+                        playableSubjectId = resolved,
+                        isResolvingStreamSource = false,
+                        streamMatchNotFound = resolved == null
+                    )
+                }
+                resolved
+            } else {
+                subjectId
+            }
+
+            val historyId = targetSubjectId ?: subjectId
+            val history = repository.getLatestHistoryForSubject(historyId)
+                ?: if (historyId != subjectId) repository.getLatestHistoryForSubject(subjectId) else null
+            val pref = repository.getUserPreference(historyId)
+            _detailState.update {
+                it.copy(
+                    resumeHistory = history,
+                    selectedSeason = history?.season?.takeIf { s -> s > 0 } ?: it.selectedSeason,
+                    selectedDubSubjectId = pref?.preferredAudioSubjectId ?: historyId
+                )
+            }
+
+            if (targetSubjectId.isNullOrBlank()) {
+                return@launch
+            }
+
+            if (isExternal) {
+                val mbDetail = repository.getDetail(targetSubjectId, forceRefresh)
+                if (mbDetail is ApiResult.Success && !mbDetail.data.dubs.isNullOrEmpty()) {
+                    val dubList = mbDetail.data.dubs.orEmpty()
+                    val preferredDub = pref?.preferredAudioSubjectId
+                        ?.takeIf { prefId -> dubList.any { it.subjectId == prefId } }
+                    _detailState.update { current ->
+                        val merged = (current.detailState as? ApiResult.Success)?.data?.copy(dubs = dubList)
+                        val resolvedDub = preferredDub ?: current.selectedDubSubjectId ?: targetSubjectId
+                        if (merged != null) {
+                            current.copy(
+                                detailState = ApiResult.Success(merged),
+                                selectedDubSubjectId = resolvedDub,
+                                playableSubjectId = resolvedDub
+                            )
+                        } else current
+                    }
+                }
+            }
+
+            if (detailRes.data.isSeries) {
+                if (!isExternal || _detailState.value.episodesState == null) {
+                    _detailState.update { it.copy(episodesState = ApiResult.Loading) }
+                }
+                val epRes = repository.getEpisodes(targetSubjectId, forceRefresh)
+                val mbSeasons = (epRes as? ApiResult.Success)?.data?.seasons.orEmpty()
+                if (mbSeasons.isNotEmpty()) {
+                    val firstSeason = mbSeasons.first().season
+                    _detailState.update {
+                        val targetSeason = if (history != null && history.season > 0) history.season else firstSeason
+                        it.copy(episodesState = epRes, selectedSeason = targetSeason)
+                    }
+                } else if (_detailState.value.episodesState !is ApiResult.Success) {
+                    val fallbackEp = if (isExternal) repository.getEpisodes(subjectId, forceRefresh) else epRes
+                    val firstFallback = (fallbackEp as? ApiResult.Success)?.data?.seasons?.firstOrNull()?.season ?: 1
+                    _detailState.update {
+                        val targetSeason = if (history != null && history.season > 0) history.season else firstFallback
+                        it.copy(episodesState = fallbackEp, selectedSeason = targetSeason)
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectSeason(season: Int) {
+        _detailState.update { it.copy(selectedSeason = season) }
+    }
+
+    fun selectDubOption(dubSubjectId: String) {
+        val targetId = _detailState.value.playableSubjectId ?: _detailState.value.subjectId
+        _detailState.update { it.copy(selectedDubSubjectId = dubSubjectId, playableSubjectId = dubSubjectId) }
+        viewModelScope.launch {
+            val existing = repository.getUserPreference(targetId)
+            repository.saveUserPreference(
+                UserPreferenceEntity(
+                    subjectId = targetId,
+                    preferredQuality = existing?.preferredQuality,
+                    preferredAudioSubjectId = dubSubjectId,
+                    preferredSubtitleCode = existing?.preferredSubtitleCode
+                )
+            )
+        }
+    }
+
+    fun observeIsInWatchlist(subjectId: String): Flow<Boolean> = repository.observeIsInWatchlist(subjectId)
+
+    fun observeSubjectHistory(subjectId: String): Flow<List<WatchHistoryEntity>> =
+        repository.observeSubjectHistory(subjectId)
+
+    fun toggleWatchlist(summary: MediaSummary, currentlyInWatchlist: Boolean) {
+        viewModelScope.launch { repository.toggleWatchlist(summary, currentlyInWatchlist) }
+    }
+
+    fun removeFromWatchlist(subjectId: String) {
+        viewModelScope.launch { repository.removeFromWatchlist(subjectId) }
+    }
+
+    fun deleteHistoryItem(historyId: String) {
+        viewModelScope.launch { repository.deleteHistoryItem(historyId) }
+    }
+
+    fun clearWatchHistory() {
+        viewModelScope.launch { repository.clearWatchHistory() }
+    }
+
+    // ---------- Video Player & Streaming ----------
+    fun openPlayer(
+        subjectId: String,
+        season: Int = 0,
+        episode: Int = 0,
+        startPositionOverrideMs: Long? = null
+    ) {
+        streamJob?.cancel()
+        streamJob = viewModelScope.launch {
+            val settings = appSettings.value
+            val cachedDetail = (_detailState.value.detailState as? ApiResult.Success)?.data
+                ?.takeIf { it.subjectId == subjectId }
+                ?: (repository.getDetail(subjectId) as? ApiResult.Success)?.data
+
+            val isSeries = cachedDetail?.isSeries ?: (season > 0 || episode > 0)
+            val resolvedSe = if (isSeries) season.coerceAtLeast(1) else 0
+            val resolvedEp = if (isSeries) episode.coerceAtLeast(1) else 0
+
+            val epResp = if (isSeries) (repository.getEpisodes(subjectId) as? ApiResult.Success)?.data else null
+            val seasonMap = epResp?.seasons?.associate { it.season to it.episodeCount }.orEmpty()
+            val availableSeasons = epResp?.seasons?.map { it.season }.orEmpty()
+            val epCount = seasonMap[resolvedSe] ?: 0
+
+            val pref = repository.getUserPreference(subjectId)
+            val activeDubSubjectId = pref?.preferredAudioSubjectId
+                ?.takeIf { dubId -> cachedDetail?.dubs?.any { it.subjectId == dubId } == true }
+                ?: _detailState.value.selectedDubSubjectId?.takeIf { it.isNotBlank() }
+                ?: subjectId
+
+            val history = repository.getHistoryForEpisode(subjectId, resolvedSe, resolvedEp, isSeries)
+            val startPos = startPositionOverrideMs ?: history?.positionMs ?: 0L
+
+            _playerState.value = PlayerUiState(
+                rootSubjectId = subjectId,
+                activeStreamSubjectId = activeDubSubjectId,
+                title = cachedDetail?.title ?: "Streaming",
+                posterUrl = cachedDetail?.cover.orEmpty(),
+                isSeries = isSeries,
+                season = resolvedSe,
+                episode = resolvedEp,
+                detailPath = cachedDetail?.detailPath,
+                totalEpisodesInSeason = epCount,
+                availableSeasons = availableSeasons,
+                seasonEpisodeCounts = seasonMap,
+                availableDubs = cachedDetail?.dubs.orEmpty(),
+                isLoadingStreams = true,
+                subtitleDelayMs = settings.subtitleDelayMs,
+                playbackSpeed = settings.defaultPlaybackSpeed,
+                resumePositionMs = startPos
+            )
+
+            fetchStreamsAndCaptions(
+                streamSubjectId = activeDubSubjectId,
+                season = resolvedSe,
+                episode = resolvedEp,
+                detailPath = cachedDetail?.detailPath,
+                preferredQuality = pref?.preferredQuality ?: settings.defaultQuality,
+                preferredSubCode = pref?.preferredSubtitleCode ?: settings.preferredSubtitleCode
+            )
+        }
+    }
+
+    private suspend fun fetchStreamsAndCaptions(
+        streamSubjectId: String,
+        season: Int,
+        episode: Int,
+        detailPath: String?,
+        preferredQuality: String,
+        preferredSubCode: String,
+        keepPositionMs: Long? = null
+    ) {
+        failedStreamUrlsInSession.clear()
+        failedHostsInSession.clear()
+        _playerState.update {
+            it.copy(
+                isLoadingStreams = true,
+                streamError = null,
+                diagnosticsState = null
+            )
+        }
+
+        // Offline-first playback check when downloaded file exists locally
+        val localDownload = repository.getCompletedDownload(streamSubjectId, season, episode)
+        if (localDownload != null && downloadEngine.isLocalTargetValid(localDownload.localPath)) {
+            val localUri = if (
+                localDownload.localPath.startsWith("content://") ||
+                localDownload.localPath.startsWith("file://")
+            ) {
+                localDownload.localPath
+            } else {
+                Uri.fromFile(java.io.File(localDownload.localPath)).toString()
+            }
+            val offlineSource = StreamSource(
+                source = "Offline Download",
+                format = "LOCAL",
+                quality = localDownload.qualityLabel,
+                qualityValue = localDownload.qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: 1080,
+                url = localUri
+            )
+            _playerState.update {
+                it.copy(
+                    isLoadingStreams = false,
+                    streams = listOf(offlineSource),
+                    selectedStream = offlineSource,
+                    resumePositionMs = keepPositionMs ?: it.resumePositionMs,
+                    streamError = null
+                )
+            }
+            return
+        }
+
+        when (val streamsRes = repository.getStreams(streamSubjectId, season, episode, detailPath)) {
+            is ApiResult.Success -> {
+                val validStreams = filterManualQualityStreams(streamsRes.data)
+                if (validStreams.isEmpty()) {
+                    _playerState.update {
+                        it.copy(
+                            isLoadingStreams = false,
+                            streams = emptyList(),
+                            selectedStream = null,
+                            streamError = ApiResult.Error(
+                                kind = ErrorKind.NOT_FOUND,
+                                message = "No streaming sources returned by CineStream for this title/episode."
+                            )
+                        )
+                    }
+                    return
+                }
+
+                val matched = pickPreferredStream(validStreams, preferredQuality)
+                _playerState.update {
+                    it.copy(
+                        isLoadingStreams = false,
+                        streams = validStreams,
+                        selectedStream = matched,
+                        resumePositionMs = keepPositionMs ?: it.resumePositionMs,
+                        streamError = null
+                    )
+                }
+            }
+            is ApiResult.Error -> {
+                _playerState.update {
+                    it.copy(
+                        isLoadingStreams = false,
+                        streams = emptyList(),
+                        selectedStream = null,
+                        streamError = streamsRes
+                    )
+                }
+                return
+            }
+            ApiResult.Loading -> Unit
+        }
+
+        // Load captions independently
+        when (val captionsRes = repository.getCaptions(streamSubjectId, season, episode)) {
+            is ApiResult.Success -> {
+                val list = captionsRes.data
+                val initialCaption = if (preferredSubCode.equals("off", ignoreCase = true)) {
+                    null
+                } else {
+                    list.firstOrNull { it.code.equals(preferredSubCode, ignoreCase = true) }
+                        ?: list.firstOrNull { it.code.equals("en", ignoreCase = true) }
+                }
+                _playerState.update { it.copy(captions = list) }
+                selectExternalCaption(initialCaption)
+            }
+            is ApiResult.Error -> {
+                _playerState.update {
+                    it.copy(captions = emptyList(), subtitleErrorMessage = captionsRes.message)
+                }
+            }
+            ApiResult.Loading -> Unit
+        }
+    }
+
+    /**
+     * Manual quality selection strictly uses API-returned sources.
+     * Filters out 23-second update-app stub streams unless nothing else was returned,
+     * and sorts cleanly by resolution + non-DASH priority.
+     */
+    private fun filterManualQualityStreams(raw: List<StreamSource>): List<StreamSource> {
+        val nonBlank = raw.filter { !it.url.isNullOrBlank() }
+        val nonStubs = nonBlank.filter { !it.isStubStream }
+        val pool = if (nonStubs.isNotEmpty()) nonStubs else nonBlank
+        return pool.sortedWith(compareByDescending<StreamSource> { it.qualityValue }.thenBy { it.isDash })
+    }
+
+    private fun pickPreferredStream(streams: List<StreamSource>, preferredQuality: String): StreamSource {
+        val targetQ = preferredQuality.filter { it.isDigit() }.toIntOrNull()
+        if (targetQ != null) {
+            streams.firstOrNull { it.qualityValue == targetQ && !it.isDash }?.let { return it }
+            streams.firstOrNull { it.qualityValue == targetQ }?.let { return it }
+        }
+        // Prefer direct H264 MP4/HLS at highest available quality up to 1080p for broadest MediaCodec compatibility
+        return streams.firstOrNull { !it.isDash && it.qualityValue in 360..1080 }
+            ?: streams.first()
+    }
+
+    fun selectManualQuality(stream: StreamSource, currentPositionMs: Long) {
+        val rootId = _playerState.value.rootSubjectId
+        failedStreamUrlsInSession.clear()
+        failedHostsInSession.clear()
+        _playerState.update {
+            it.copy(
+                selectedStream = stream,
+                resumePositionMs = currentPositionMs,
+                streamError = null
+            )
+        }
+        viewModelScope.launch {
+            val prev = repository.getUserPreference(rootId)
+            repository.saveUserPreference(
+                UserPreferenceEntity(
+                    subjectId = rootId,
+                    preferredQuality = stream.normalizedQualityLabel,
+                    preferredAudioSubjectId = prev?.preferredAudioSubjectId,
+                    preferredSubtitleCode = prev?.preferredSubtitleCode
+                )
+            )
+        }
+    }
+
+    /**
+     * Attempts automatic fallback when the current stream fails with a CDN block/expiry
+     * (HTTP 403/426/404), prioritizing CloudFront macdn.hakunaymatata.com -> HLS -> UGC bcdn.hakunaymatata.com
+     * -> any other untried distinct CDN host or format.
+     */
+    fun tryFallbackStreamOnError(failedUrl: String?, currentPositionMs: Long): Boolean {
+        val state = _playerState.value
+        val failed = state.selectedStream ?: return false
+        val urlKey = failedUrl ?: failed.url ?: return false
+        failedStreamUrlsInSession.add(urlKey)
+        if (failed.cdnHost.isNotBlank()) {
+            failedHostsInSession.add(failed.cdnHost)
+        }
+
+        val candidates = state.streams.filter { candidate ->
+            val u = candidate.url ?: return@filter false
+            u !in failedStreamUrlsInSession &&
+                !candidate.isStubStream &&
+                (candidate.cdnHost.isBlank() || candidate.cdnHost !in failedHostsInSession)
+        }
+        val next = candidates.firstOrNull { it.cdnHost.contains("macdn.hakunaymatata.com") }
+            ?: candidates.firstOrNull { it.isHls }
+            ?: candidates.firstOrNull { it.cdnHost == "bcdn.hakunaymatata.com" }
+            ?: candidates.firstOrNull { it.cdnHost != failed.cdnHost && it.cdnHost.isNotBlank() }
+            ?: state.streams.firstOrNull { candidate ->
+                val u = candidate.url ?: return@firstOrNull false
+                u !in failedStreamUrlsInSession && !candidate.isStubStream && candidate.format != failed.format
+            }
+            ?: return false
+
+        _playerState.update {
+            it.copy(
+                selectedStream = next,
+                resumePositionMs = currentPositionMs.coerceAtLeast(it.resumePositionMs),
+                streamError = null
+            )
+        }
+        return true
+    }
+
+    fun switchDubTrack(dub: DubOption, currentPositionMs: Long) {
+        val dubId = dub.subjectId ?: return
+        val state = _playerState.value
+        if (dubId == state.activeStreamSubjectId) return
+
+        streamJob?.cancel()
+        streamJob = viewModelScope.launch {
+            _playerState.update {
+                it.copy(
+                    activeStreamSubjectId = dubId,
+                    resumePositionMs = currentPositionMs
+                )
+            }
+            if (_detailState.value.playableSubjectId == state.activeStreamSubjectId ||
+                _detailState.value.selectedDubSubjectId == state.activeStreamSubjectId
+            ) {
+                _detailState.update {
+                    it.copy(selectedDubSubjectId = dubId, playableSubjectId = dubId)
+                }
+            }
+            val prev = repository.getUserPreference(state.rootSubjectId)
+            repository.saveUserPreference(
+                UserPreferenceEntity(
+                    subjectId = state.rootSubjectId,
+                    preferredQuality = prev?.preferredQuality,
+                    preferredAudioSubjectId = dubId,
+                    preferredSubtitleCode = prev?.preferredSubtitleCode
+                )
+            )
+            fetchStreamsAndCaptions(
+                streamSubjectId = dubId,
+                season = state.season,
+                episode = state.episode,
+                detailPath = state.detailPath,
+                preferredQuality = state.selectedStream?.normalizedQualityLabel ?: appSettings.value.defaultQuality,
+                preferredSubCode = state.selectedCaption?.code ?: appSettings.value.preferredSubtitleCode,
+                keepPositionMs = currentPositionMs
+            )
+        }
+    }
+
+    fun switchEpisode(season: Int, episode: Int) {
+        val state = _playerState.value
+        if (state.rootSubjectId.isBlank()) return
+        openPlayer(subjectId = state.rootSubjectId, season = season, episode = episode)
+    }
+
+    fun selectExternalCaption(caption: CaptionTrack?) {
+        val state = _playerState.value
+        subtitleJob?.cancel()
+        if (caption == null || caption.url.isNullOrBlank()) {
+            _playerState.update {
+                it.copy(
+                    selectedCaption = null,
+                    preparedSubtitleUri = null,
+                    subtitleErrorMessage = null
+                )
+            }
+            saveSubtitlePref("off")
+            return
+        }
+        subtitleJob = viewModelScope.launch {
+            _playerState.update { it.copy(selectedCaption = caption, subtitleErrorMessage = null) }
+            val result = SubtitleDelayProcessor.prepareSubtitleUri(
+                context = getApplication(),
+                remoteUrl = caption.url,
+                delayMs = _playerState.value.subtitleDelayMs
+            )
+            result.onSuccess { (uri, isVtt) ->
+                _playerState.update {
+                    it.copy(
+                        preparedSubtitleUri = uri,
+                        preparedSubtitleIsVtt = isVtt,
+                        subtitleErrorMessage = null
+                    )
+                }
+            }.onFailure { err ->
+                // Never pass a failing remote subtitle URI into ExoPlayer's MergingMediaSource
+                _playerState.update {
+                    it.copy(
+                        preparedSubtitleUri = null,
+                        preparedSubtitleIsVtt = false,
+                        subtitleErrorMessage = "Subtitle track unavailable (${err.localizedMessage}); playing without external subtitles."
+                    )
+                }
+            }
+            saveSubtitlePref(caption.code ?: "en")
+        }
+    }
+
+    fun setSubtitleDelayMs(delayMs: Long) {
+        val clamped = delayMs.coerceIn(-5000L, 5000L)
+        _playerState.update { it.copy(subtitleDelayMs = clamped) }
+        val activeCaption = _playerState.value.selectedCaption
+        if (activeCaption != null) {
+            selectExternalCaption(activeCaption)
+        }
+        viewModelScope.launch { settingsStore.setSubtitleDelayMs(clamped) }
+    }
+
+    private fun saveSubtitlePref(code: String) {
+        val rootId = _playerState.value.rootSubjectId
+        if (rootId.isBlank()) return
+        viewModelScope.launch {
+            val prev = repository.getUserPreference(rootId)
+            repository.saveUserPreference(
+                UserPreferenceEntity(
+                    subjectId = rootId,
+                    preferredQuality = prev?.preferredQuality,
+                    preferredAudioSubjectId = prev?.preferredAudioSubjectId,
+                    preferredSubtitleCode = code
+                )
+            )
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        _playerState.update { it.copy(playbackSpeed = speed) }
+    }
+
+    fun persistPlaybackProgress(positionMs: Long, durationMs: Long) {
+        val state = _playerState.value
+        if (state.rootSubjectId.isBlank()) return
+        viewModelScope.launch {
+            repository.savePlaybackProgress(
+                subjectId = state.rootSubjectId,
+                title = state.title,
+                posterUrl = state.posterUrl,
+                isSeries = state.isSeries,
+                season = state.season,
+                episode = state.episode,
+                positionMs = positionMs,
+                durationMs = durationMs
+            )
+        }
+    }
+
+    fun runStreamDiagnostics() {
+        val state = _playerState.value
+        if (state.activeStreamSubjectId.isBlank()) return
+        viewModelScope.launch {
+            _playerState.update { it.copy(diagnosticsState = ApiResult.Loading) }
+            val res = repository.getStreamDiagnostics(
+                subjectId = state.activeStreamSubjectId,
+                season = state.season,
+                episode = state.episode
+            )
+            _playerState.update { it.copy(diagnosticsState = res) }
+        }
+    }
+
+    fun loadVlcSources() {
+        val state = _playerState.value
+        if (state.activeStreamSubjectId.isBlank()) return
+        viewModelScope.launch {
+            when (val res = repository.getVlcSources(state.activeStreamSubjectId, state.season, state.episode)) {
+                is ApiResult.Success -> _playerState.update {
+                    it.copy(vlcSources = res.data.sources, vlcError = if (res.data.sources.isEmpty()) "No direct MP4 VLC sources available." else null)
+                }
+                is ApiResult.Error -> _playerState.update { it.copy(vlcError = res.message) }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun retryPlayerStreams() {
+        val state = _playerState.value
+        if (state.rootSubjectId.isBlank()) return
+        streamJob?.cancel()
+        streamJob = viewModelScope.launch {
+            fetchStreamsAndCaptions(
+                streamSubjectId = state.activeStreamSubjectId.ifBlank { state.rootSubjectId },
+                season = state.season,
+                episode = state.episode,
+                detailPath = state.detailPath,
+                preferredQuality = state.selectedStream?.normalizedQualityLabel ?: appSettings.value.defaultQuality,
+                preferredSubCode = state.selectedCaption?.code ?: appSettings.value.preferredSubtitleCode,
+                keepPositionMs = state.resumePositionMs
+            )
+        }
+    }
+
+    // ---------- Settings & Health ----------
+    fun checkApiHealth() {
+        viewModelScope.launch {
+            _healthState.value = ApiResult.Loading
+            _healthState.value = repository.getHealth()
+        }
+    }
+
+    fun clearAppCaches(): String {
+        repository.clearMemoryCaches()
+        VideoCacheManager.clearVideoCache(getApplication())
+        return "Cleared video and metadata caches"
+    }
+
+    // ---------- Offline Downloads ----------
+    fun enqueueDownload(
+        rootSubjectId: String,
+        streamSubjectId: String,
+        title: String,
+        posterUrl: String,
+        isSeries: Boolean,
+        season: Int,
+        episode: Int
+    ) {
+        downloadEngine.enqueue(
+            rootSubjectId = rootSubjectId,
+            streamSubjectId = streamSubjectId,
+            title = title,
+            posterUrl = posterUrl,
+            isSeries = isSeries,
+            season = season,
+            episode = episode,
+            preferredQuality = appSettings.value.defaultQuality
+        )
+    }
+
+    fun enqueueSeasonDownloads(
+        rootSubjectId: String,
+        streamSubjectId: String,
+        title: String,
+        posterUrl: String,
+        season: Int,
+        episodeCount: Int
+    ) {
+        for (ep in 1..episodeCount.coerceAtLeast(0)) {
+            downloadEngine.enqueue(
+                rootSubjectId = rootSubjectId,
+                streamSubjectId = streamSubjectId,
+                title = title,
+                posterUrl = posterUrl,
+                isSeries = true,
+                season = season,
+                episode = ep,
+                preferredQuality = appSettings.value.defaultQuality
+            )
+        }
+    }
+
+    fun pauseDownload(downloadId: String) = downloadEngine.pause(downloadId)
+    fun resumeOrRetryDownload(downloadId: String) = downloadEngine.resumeOrRetry(downloadId)
+    fun pauseShowDownloads(rootSubjectId: String) = downloadEngine.pauseAllForSubject(rootSubjectId)
+    fun resumeShowDownloads(rootSubjectId: String) = downloadEngine.resumeAllForSubject(rootSubjectId)
+    fun deleteDownload(downloadId: String) = downloadEngine.deleteDownload(downloadId)
+    fun deleteShowDownloads(rootSubjectId: String) = downloadEngine.deleteDownloadsForSubject(rootSubjectId)
+
+    fun setCustomDownloadFolder(uriString: String, displayLabel: String) {
+        viewModelScope.launch {
+            settingsStore.setDownloadFolder(uriString, displayLabel)
+        }
+    }
+
+    fun resetDownloadFolder() {
+        viewModelScope.launch {
+            settingsStore.setDownloadFolder("", "Downloads › CineStream")
+        }
+    }
+}
