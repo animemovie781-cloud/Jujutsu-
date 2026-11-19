@@ -683,35 +683,60 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
             val detailRes = repository.getDetail(subjectId, forceRefresh)
             val cachedSummary = repository.getCachedSummary(subjectId)
 
-            _detailState.update {
-                it.copy(detailState = detailRes)
-            }
-
             if (detailRes !is ApiResult.Success) {
-                _detailState.update { it.copy(isResolvingStreamSource = false) }
+                _detailState.update {
+                    it.copy(detailState = detailRes, isResolvingStreamSource = false)
+                }
                 return@launch
             }
 
-            // Show AniList / TMDB seasons & episodes right away so Seasons & Episodes never stays blank
-            if (isExternal && detailRes.data.isSeries) {
-                _detailState.update { it.copy(episodesState = ApiResult.Loading) }
+            // Ensure series status is preserved if opened from a Series card or embedded seasons exist
+            val rawDetail = detailRes.data
+            val effectiveDetail = if ((cachedSummary?.isSeries == true || !rawDetail.seasons.isNullOrEmpty()) && !rawDetail.isSeries) {
+                rawDetail.copy(subjectType = 2, type = "Series")
+            } else {
+                rawDetail
+            }
+
+            // Immediately populate episodesState from DetailResponse.seasons if present, or fetch right away
+            val embeddedSeasons = effectiveDetail.seasons.orEmpty()
+            val initialEpisodesState: ApiResult<EpisodesResponse>? = when {
+                !effectiveDetail.isSeries -> null
+                embeddedSeasons.isNotEmpty() -> ApiResult.Success(
+                    EpisodesResponse(subjectId = subjectId, seasons = embeddedSeasons)
+                )
+                else -> ApiResult.Loading
+            }
+            val initialSeasonNum = embeddedSeasons.firstOrNull()?.season ?: 1
+
+            _detailState.update {
+                it.copy(
+                    detailState = ApiResult.Success(effectiveDetail),
+                    episodesState = initialEpisodesState,
+                    selectedSeason = initialSeasonNum
+                )
+            }
+
+            // Fetch or enrich metadata seasons & episodes immediately if not already multi-season
+            if (effectiveDetail.isSeries && embeddedSeasons.size <= 1) {
                 val metaEpRes = repository.getEpisodes(subjectId, forceRefresh)
                 if (metaEpRes is ApiResult.Success && metaEpRes.data.seasons.isNotEmpty()) {
                     val firstMetaSeason = metaEpRes.data.seasons.first().season
                     _detailState.update {
                         it.copy(episodesState = metaEpRes, selectedSeason = firstMetaSeason)
                     }
+                } else if (!isExternal && embeddedSeasons.isEmpty()) {
+                    _detailState.update { it.copy(episodesState = metaEpRes) }
                 }
             }
 
             val targetSubjectId = if (isExternal) {
-                val detail = detailRes.data
                 val matcherSummary = cachedSummary ?: MediaSummary(
                     subjectId = subjectId,
-                    title = detail.title.orEmpty(),
-                    posterUrl = detail.cover.orEmpty(),
-                    year = detail.releaseDate?.take(4).orEmpty(),
-                    isSeries = detail.isSeries
+                    title = effectiveDetail.title.orEmpty(),
+                    posterUrl = effectiveDetail.cover.orEmpty(),
+                    year = effectiveDetail.releaseDate?.take(4).orEmpty(),
+                    isSeries = effectiveDetail.isSeries
                 )
                 val resolved = repository.resolvePlayableSubjectId(matcherSummary)
                 _detailState.update {
@@ -731,25 +756,44 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
                 ?: if (historyId != subjectId) repository.getLatestHistoryForSubject(subjectId) else null
             val pref = repository.getUserPreference(historyId)
             _detailState.update {
+                val currentSeasons = (it.episodesState as? ApiResult.Success)?.data?.seasons.orEmpty()
+                val validHistorySeason = history?.season?.takeIf { s ->
+                    s > 0 && (currentSeasons.isEmpty() || currentSeasons.any { info -> info.season == s })
+                }
                 it.copy(
                     resumeHistory = history,
-                    selectedSeason = history?.season?.takeIf { s -> s > 0 } ?: it.selectedSeason,
+                    selectedSeason = validHistorySeason ?: it.selectedSeason,
                     selectedDubSubjectId = pref?.preferredAudioSubjectId ?: historyId
                 )
             }
 
             if (targetSubjectId.isNullOrBlank()) {
+                // Ensure external series still has seasons displayed even when stream match wasn't automatic
+                if (effectiveDetail.isSeries && _detailState.value.episodesState !is ApiResult.Success) {
+                    val fallbackEp = repository.getEpisodes(subjectId, forceRefresh)
+                    val firstSeason = (fallbackEp as? ApiResult.Success)?.data?.seasons?.firstOrNull()?.season ?: 1
+                    _detailState.update {
+                        it.copy(episodesState = fallbackEp, selectedSeason = firstSeason)
+                    }
+                }
                 return@launch
             }
 
             if (isExternal) {
                 val mbDetail = repository.getDetail(targetSubjectId, forceRefresh)
-                if (mbDetail is ApiResult.Success && !mbDetail.data.dubs.isNullOrEmpty()) {
+                if (mbDetail is ApiResult.Success) {
                     val dubList = mbDetail.data.dubs.orEmpty()
                     val preferredDub = pref?.preferredAudioSubjectId
                         ?.takeIf { prefId -> dubList.any { it.subjectId == prefId } }
                     _detailState.update { current ->
-                        val merged = (current.detailState as? ApiResult.Success)?.data?.copy(dubs = dubList)
+                        val curData = (current.detailState as? ApiResult.Success)?.data
+                        val mbSeasons = mbDetail.data.seasons.orEmpty()
+                        val curSeasons = curData?.seasons.orEmpty()
+                        val bestSeasons = if (mbSeasons.size > curSeasons.size) mbSeasons else curSeasons
+                        val merged = curData?.copy(
+                            dubs = dubList.ifEmpty { curData.dubs },
+                            seasons = bestSeasons.ifEmpty { null }
+                        )
                         val resolvedDub = preferredDub ?: current.selectedDubSubjectId ?: targetSubjectId
                         if (merged != null) {
                             current.copy(
@@ -762,24 +806,72 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
                 }
             }
 
-            if (detailRes.data.isSeries) {
-                if (!isExternal || _detailState.value.episodesState == null) {
-                    _detailState.update { it.copy(episodesState = ApiResult.Loading) }
-                }
+            if (effectiveDetail.isSeries) {
                 val epRes = repository.getEpisodes(targetSubjectId, forceRefresh)
                 val mbSeasons = (epRes as? ApiResult.Success)?.data?.seasons.orEmpty()
-                if (mbSeasons.isNotEmpty()) {
-                    val firstSeason = mbSeasons.first().season
+                val existingSeasons = (_detailState.value.episodesState as? ApiResult.Success)?.data?.seasons.orEmpty()
+                val maxTotalEpisodes = maxOf(
+                    mbSeasons.sumOf { it.episodeCount },
+                    existingSeasons.sumOf { it.episodeCount },
+                    effectiveDetail.seasons.orEmpty().sumOf { it.episodeCount }
+                )
+                val isLikelyAnime = subjectId.startsWith("anilist:") ||
+                    effectiveDetail.genre.orEmpty().contains("Animation", ignoreCase = true) ||
+                    effectiveDetail.genre.orEmpty().contains("Anime", ignoreCase = true)
+
+                val chosenSeasons = when {
+                    existingSeasons.size > mbSeasons.size -> existingSeasons
+                    mbSeasons.isNotEmpty() -> mbSeasons
+                    else -> existingSeasons
+                }
+                if (chosenSeasons.isNotEmpty()) {
+                    val rawEnriched = if (chosenSeasons.size <= 1) {
+                        repository.enrichFlattenedSeasonsIfNeeded(
+                            subjectId = targetSubjectId,
+                            rawEp = EpisodesResponse(
+                                subjectId = targetSubjectId,
+                                seasons = listOf(
+                                    chosenSeasons.first().copy(
+                                        episodeCount = maxOf(chosenSeasons.first().episodeCount, maxTotalEpisodes)
+                                    )
+                                )
+                            ),
+                            titleHint = effectiveDetail.title,
+                            genreHint = effectiveDetail.genre,
+                            yearHint = effectiveDetail.releaseDate
+                        ).seasons
+                    } else chosenSeasons
+
+                    val enriched = repository.reconcileSeasonsWithTotalEpisodes(
+                        seasons = rawEnriched,
+                        totalAvailableEpisodes = maxTotalEpisodes,
+                        isLikelyAnime = isLikelyAnime
+                    )
+
+                    val firstSeason = enriched.first().season
+                    val targetSeason = history?.season?.takeIf { hSe -> enriched.any { it.season == hSe } }
+                        ?: _detailState.value.selectedSeason.takeIf { curSe -> enriched.any { it.season == curSe } }
+                        ?: firstSeason
+                    repository.cacheSeasonsForSubject(subjectId, enriched)
+                    repository.cacheSeasonsForSubject(targetSubjectId, enriched)
+                    _detailState.value.selectedDubSubjectId?.takeIf { it.isNotBlank() }?.let { dubId ->
+                        repository.cacheSeasonsForSubject(dubId, enriched)
+                    }
                     _detailState.update {
-                        val targetSeason = if (history != null && history.season > 0) history.season else firstSeason
-                        it.copy(episodesState = epRes, selectedSeason = targetSeason)
+                        val updatedDetail = (it.detailState as? ApiResult.Success)?.data?.copy(seasons = enriched)
+                        it.copy(
+                            detailState = if (updatedDetail != null) ApiResult.Success(updatedDetail) else it.detailState,
+                            episodesState = ApiResult.Success(
+                                EpisodesResponse(subjectId = targetSubjectId, seasons = enriched)
+                            ),
+                            selectedSeason = targetSeason
+                        )
                     }
                 } else if (_detailState.value.episodesState !is ApiResult.Success) {
-                    val fallbackEp = if (isExternal) repository.getEpisodes(subjectId, forceRefresh) else epRes
+                    val fallbackEp = repository.getEpisodes(subjectId, forceRefresh)
                     val firstFallback = (fallbackEp as? ApiResult.Success)?.data?.seasons?.firstOrNull()?.season ?: 1
                     _detailState.update {
-                        val targetSeason = if (history != null && history.season > 0) history.season else firstFallback
-                        it.copy(episodesState = fallbackEp, selectedSeason = targetSeason)
+                        it.copy(episodesState = fallbackEp, selectedSeason = firstFallback)
                     }
                 }
             }
@@ -792,6 +884,10 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
 
     fun selectDubOption(dubSubjectId: String) {
         val targetId = _detailState.value.playableSubjectId ?: _detailState.value.subjectId
+        val activeSeasons = (_detailState.value.episodesState as? ApiResult.Success)?.data?.seasons.orEmpty()
+        if (activeSeasons.isNotEmpty()) {
+            repository.cacheSeasonsForSubject(dubSubjectId, activeSeasons)
+        }
         _detailState.update { it.copy(selectedDubSubjectId = dubSubjectId, playableSubjectId = dubSubjectId) }
         viewModelScope.launch {
             val existing = repository.getUserPreference(targetId)
@@ -837,24 +933,52 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
             val settings = appSettings.value
-            val cachedDetail = (_detailState.value.detailState as? ApiResult.Success)?.data
-                ?.takeIf { it.subjectId == subjectId }
+            val currentDetailState = _detailState.value
+            val activeDetailData = (currentDetailState.detailState as? ApiResult.Success)?.data
+                ?.takeIf { detailData ->
+                    detailData.subjectId == subjectId ||
+                        currentDetailState.subjectId == subjectId ||
+                        currentDetailState.playableSubjectId == subjectId ||
+                        currentDetailState.selectedDubSubjectId == subjectId ||
+                        detailData.dubs?.any { it.subjectId == subjectId } == true
+                }
+            val cachedDetail = activeDetailData
                 ?: (repository.getDetail(subjectId) as? ApiResult.Success)?.data
 
             val isSeries = cachedDetail?.isSeries ?: (season > 0 || episode > 0)
             val resolvedSe = if (isSeries) season.coerceAtLeast(1) else 0
             val resolvedEp = if (isSeries) episode.coerceAtLeast(1) else 0
 
-            val epResp = if (isSeries) (repository.getEpisodes(subjectId) as? ApiResult.Success)?.data else null
-            val seasonMap = epResp?.seasons?.associate { it.season to it.episodeCount }.orEmpty()
-            val availableSeasons = epResp?.seasons?.map { it.season }.orEmpty()
-            val epCount = seasonMap[resolvedSe] ?: 0
+            val detailScreenSeasons = if (activeDetailData != null) {
+                (currentDetailState.episodesState as? ApiResult.Success)?.data?.seasons.orEmpty()
+            } else {
+                emptyList()
+            }
+            val repoSeasons = if (isSeries) {
+                (repository.getEpisodes(subjectId) as? ApiResult.Success)?.data?.seasons.orEmpty()
+            } else {
+                emptyList()
+            }
+            val effectiveSeasons = if (detailScreenSeasons.size >= repoSeasons.size && detailScreenSeasons.isNotEmpty()) {
+                detailScreenSeasons
+            } else {
+                repoSeasons
+            }
 
             val pref = repository.getUserPreference(subjectId)
             val activeDubSubjectId = pref?.preferredAudioSubjectId
                 ?.takeIf { dubId -> cachedDetail?.dubs?.any { it.subjectId == dubId } == true }
-                ?: _detailState.value.selectedDubSubjectId?.takeIf { it.isNotBlank() }
+                ?: currentDetailState.selectedDubSubjectId?.takeIf { it.isNotBlank() && activeDetailData != null }
                 ?: subjectId
+
+            if (effectiveSeasons.size > 1) {
+                repository.cacheSeasonsForSubject(subjectId, effectiveSeasons)
+                repository.cacheSeasonsForSubject(activeDubSubjectId, effectiveSeasons)
+            }
+
+            val seasonMap = effectiveSeasons.associate { it.season to it.episodeCount }
+            val availableSeasons = effectiveSeasons.map { it.season }
+            val epCount = seasonMap[resolvedSe] ?: 0
 
             val history = repository.getHistoryForEpisode(subjectId, resolvedSe, resolvedEp, isSeries)
             val startPos = startPositionOverrideMs ?: history?.positionMs ?: 0L

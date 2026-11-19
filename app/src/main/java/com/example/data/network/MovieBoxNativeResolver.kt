@@ -48,12 +48,15 @@ class MovieBoxNativeResolver(context: Context) {
     suspend fun resolveStreams(
         subjectId: String,
         season: Int,
-        episode: Int
+        episode: Int,
+        absoluteEpisode: Int? = null
     ): List<StreamSource> = withContext(Dispatchers.IO) {
         if (subjectId.isBlank()) return@withContext emptyList()
         val isSeries = season > 0 || episode > 0
         val targetSe = if (isSeries) season.coerceAtLeast(1) else 0
         val targetEp = if (isSeries) episode.coerceAtLeast(1) else 1
+        val effectiveAbsEp = if (isSeries) (absoluteEpisode ?: targetEp).coerceAtLeast(targetEp) else 1
+        val isFirstEpisodeOfSeries = isSeries && targetSe == 1 && targetEp == 1 && effectiveAbsEp == 1
 
         val discovered = mutableListOf<StreamSource>()
         val seenUrls = mutableSetOf<String>()
@@ -64,22 +67,46 @@ class MovieBoxNativeResolver(context: Context) {
             discovered.add(source)
         }
 
-        // 1. Subject detail -> resourceDetectors (yields CloudFront macdn.hakunaymatata.com & resourceId)
+        // 1. Subject detail -> resourceDetectors & native season structure
         val detailJson = runCatching {
             makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/get", mapOf("subjectId" to subjectId))
         }.getOrNull()
         val detailData = detailJson?.optJSONObject("data")
+        val subjectObj = detailData?.optJSONObject("subject") ?: detailData
+        val nativeSeasons = if (detailData != null) {
+            extractSeasonsFromData(detailData, subjectObj)
+        } else {
+            emptyList()
+        }
+        val isFlattenedOnNative = isSeries && targetSe > 1 &&
+            (nativeSeasons.size <= 1 || nativeSeasons.none { it.season == targetSe })
+        val primaryPlaySe = if (isFlattenedOnNative && effectiveAbsEp > 1) 1 else targetSe
+        val primaryPlayEp = if (isFlattenedOnNative && effectiveAbsEp > 1) effectiveAbsEp else targetEp
+
         val detectors = detailData?.optJSONArray("resourceDetectors")
         var firstResourceId: String? = null
+        var matchedSeasonResourceId: String? = null
 
         if (detectors != null) {
             for (i in 0 until detectors.length()) {
                 val det = detectors.optJSONObject(i) ?: continue
-                if (firstResourceId.isNullOrBlank()) {
-                    firstResourceId = det.optString("resourceId").takeIf { it.isNotBlank() }
+                val rId = det.optString("resourceId").takeIf { it.isNotBlank() }
+                if (firstResourceId.isNullOrBlank() && rId != null) {
+                    firstResourceId = rId
                 }
+                val detSe = det.optInt("se", det.optInt("season", -1))
+                val detEp = det.optInt("ep", det.optInt("episode", -1))
+                if (rId != null && detSe == primaryPlaySe && matchedSeasonResourceId == null) {
+                    matchedSeasonResourceId = rId
+                }
+
+                // IMPORTANT: /subject-api/get does not accept se/ep parameters, so an untagged
+                // downloadUrl on a series is ALWAYS Season 1 Episode 1. Only use it for movies,
+                // S1E1, or when the detector explicitly specifies matching se & ep.
+                val explicitEpisodeMatch = detSe == primaryPlaySe && detEp == primaryPlayEp && detEp > 0
+                val allowDirectDetectorUrl = !isSeries || isFirstEpisodeOfSeries || explicitEpisodeMatch
                 val directDl = det.optString("downloadUrl")
-                if (directDl.isNotBlank() && !isDummyUrl(directDl)) {
+                if (allowDirectDetectorUrl && directDl.isNotBlank() && !isDummyUrl(directDl)) {
                     val qVal = parseResolution(
                         det.optString("resolutions").ifBlank { det.optString("resolution") },
                         directDl,
@@ -131,62 +158,89 @@ class MovieBoxNativeResolver(context: Context) {
             }
         }
 
+        val effectiveResourceId = matchedSeasonResourceId ?: firstResourceId
+
         // 2. Official /subject-api/play-info/v2 + Anti-Piracy Dummy Bypass (urlprefix= -> index.m3u8)
-        val playParams = mutableMapOf(
-            "subjectId" to subjectId,
-            "host" to "api6.aoneroom.com"
-        )
-        if (isSeries) {
-            playParams["se"] = targetSe.toString()
-            playParams["ep"] = targetEp.toString()
-        }
-        if (!firstResourceId.isNullOrBlank()) {
-            playParams["resourceId"] = firstResourceId
-        }
-        val playJson = runCatching {
-            makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/play-info/v2", playParams)
-        }.getOrNull()
-        val playData = playJson?.optJSONObject("data")
-        val globalCookie = playJson?.optString("signCookie").orEmpty()
-            .ifBlank { playData?.optString("signCookie").orEmpty() }
-        val rawPlayStreams = playData?.optJSONArray("streamList") ?: playData?.optJSONArray("streams")
+        suspend fun queryPlayInfo(reqSe: Int, reqEp: Int): Int {
+            val beforeCount = discovered.size
+            val playParams = mutableMapOf(
+                "subjectId" to subjectId,
+                "host" to "api6.aoneroom.com"
+            )
+            if (isSeries) {
+                playParams["se"] = reqSe.toString()
+                playParams["ep"] = reqEp.toString()
+            }
+            if (!effectiveResourceId.isNullOrBlank()) {
+                playParams["resourceId"] = effectiveResourceId
+            }
+            val playJson = runCatching {
+                makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/play-info/v2", playParams)
+            }.getOrNull()
+            val playData = playJson?.optJSONObject("data") ?: return 0
 
-        if (rawPlayStreams != null) {
-            for (i in 0 until rawPlayStreams.length()) {
-                val st = rawPlayStreams.optJSONObject(i) ?: continue
-                var streamUrl = st.optString("url")
-                val cookie = st.optString("signCookie").ifBlank { globalCookie }
-                val bypassed = decodeUrlPrefixCookie(cookie)
-                if (!bypassed.isNullOrBlank()) {
-                    streamUrl = bypassed
-                }
-                if (streamUrl.isBlank() || isDummyUrl(streamUrl)) continue
+            // Guard against server returning S1E1 fallback when requesting a later season/episode
+            val returnedSe = playData.optInt("se", playData.optInt("season", reqSe))
+            val returnedEp = playData.optInt("ep", playData.optInt("episode", reqEp))
+            if (isSeries && (reqSe > 1 || reqEp > 1) && returnedSe == 1 && returnedEp == 1) {
+                return 0
+            }
 
-                val qVal = parseResolution(
-                    st.optString("resolutions").ifBlank { st.optString("resolution") },
-                    streamUrl,
-                    fallback = 1080
-                )
-                val sizeMb = parseSizeMb(st.optString("size"))
-                val durSec = st.optInt("duration", 0).takeIf { it > 0 }
-                addStream(
-                    StreamSource(
-                        source = "CineStream Native PlayInfo",
-                        format = detectFormat(streamUrl, st.optString("format")),
-                        quality = "${qVal}p",
-                        qualityValue = qVal,
-                        resolutionTag = st.optString("resolutions").ifBlank { qVal.toString() },
-                        url = streamUrl,
-                        sizeMb = sizeMb,
-                        codec = st.optString("codecName").ifBlank { "h264" },
-                        durationSec = durSec,
-                        cookie = cookie.takeIf { it.isNotBlank() },
-                        headers = mapOf(
-                            "User-Agent" to EXO_NATIVE_UA,
-                            "Referer" to "https://api.inmoviebox.com/"
+            val globalCookie = playJson.optString("signCookie")
+                .ifBlank { playData.optString("signCookie") }
+            val rawPlayStreams = playData.optJSONArray("streamList") ?: playData.optJSONArray("streams")
+            if (rawPlayStreams != null) {
+                for (i in 0 until rawPlayStreams.length()) {
+                    val st = rawPlayStreams.optJSONObject(i) ?: continue
+                    val stSe = st.optInt("se", st.optInt("season", reqSe))
+                    val stEp = st.optInt("ep", st.optInt("episode", reqEp))
+                    if (isSeries && (reqSe > 1 || reqEp > 1) && stSe == 1 && stEp == 1) {
+                        continue
+                    }
+                    var streamUrl = st.optString("url")
+                    val cookie = st.optString("signCookie").ifBlank { globalCookie }
+                    val bypassed = decodeUrlPrefixCookie(cookie)
+                    if (!bypassed.isNullOrBlank()) {
+                        streamUrl = bypassed
+                    }
+                    if (streamUrl.isBlank() || isDummyUrl(streamUrl)) continue
+
+                    val qVal = parseResolution(
+                        st.optString("resolutions").ifBlank { st.optString("resolution") },
+                        streamUrl,
+                        fallback = 1080
+                    )
+                    val sizeMb = parseSizeMb(st.optString("size"))
+                    val durSec = st.optInt("duration", 0).takeIf { it > 0 }
+                    addStream(
+                        StreamSource(
+                            source = "CineStream Native PlayInfo",
+                            format = detectFormat(streamUrl, st.optString("format")),
+                            quality = "${qVal}p",
+                            qualityValue = qVal,
+                            resolutionTag = st.optString("resolutions").ifBlank { qVal.toString() },
+                            url = streamUrl,
+                            sizeMb = sizeMb,
+                            codec = st.optString("codecName").ifBlank { "h264" },
+                            durationSec = durSec,
+                            cookie = cookie.takeIf { it.isNotBlank() },
+                            headers = mapOf(
+                                "User-Agent" to EXO_NATIVE_UA,
+                                "Referer" to "https://api.inmoviebox.com/"
+                            )
                         )
                     )
-                )
+                }
+            }
+            return discovered.size - beforeCount
+        }
+
+        val addedPrimaryPlayInfo = queryPlayInfo(primaryPlaySe, primaryPlayEp)
+        if (addedPrimaryPlayInfo == 0 && isSeries && targetSe > 1) {
+            if (primaryPlaySe != 1 && effectiveAbsEp > 1) {
+                queryPlayInfo(1, effectiveAbsEp)
+            } else if (primaryPlaySe == 1 && nativeSeasons.any { it.season == targetSe }) {
+                queryPlayInfo(targetSe, targetEp)
             }
         }
 
@@ -202,11 +256,31 @@ class MovieBoxNativeResolver(context: Context) {
         if (!collectionId.isNullOrBlank()) {
             val totalVideos = belongToCollection.optInt("videoNum", 0)
             val totalPages = maxOf(1, ((totalVideos - 1) / 50) + 1)
-            val primaryPage = maxOf(1, minOf(totalPages, ((targetEp - 1) / 50) + 1))
-            val pagesToTry = linkedSetOf(primaryPage, (primaryPage - 1).coerceAtLeast(1), (primaryPage + 1).coerceAtMost(totalPages), 1)
-            val epRegex = Regex("""(?i)(?:s0*${targetSe}\s*)?(?:ep|episode|e|#|\s|^)0*${targetEp}(?:[^\d]|$)""")
+            // In UGC collections, multi-season series flattened into a single collection use continuous
+            // episode numbering (1..totalVideos, i.e. effectiveAbsEp).
+            val ugcLookupEp = if (targetSe > 1 && effectiveAbsEp > targetEp) effectiveAbsEp else targetEp
+            val absPage = maxOf(1, minOf(totalPages, ((ugcLookupEp - 1) / 50) + 1))
+            val relPage = maxOf(1, minOf(totalPages, ((targetEp - 1) / 50) + 1))
+            val pagesToTry = linkedSetOf(
+                absPage,
+                (absPage - 1).coerceAtLeast(1),
+                (absPage + 1).coerceAtMost(totalPages),
+                relPage,
+                1
+            )
+            // Strict season+episode regex (requires explicit S02E01 / Season 2 Ep 1 when targetSe > 1)
+            val strictSeasonEpRegex = Regex(
+                """(?i)(?:s|season\s*)0*${targetSe}\s*(?:ep|episode|e|\s*-\s*)0*${targetEp}(?:[^\d]|$)"""
+            )
+            // Continuous / absolute episode regex (matches Ep 25 for S2E1, or Ep 1 for S1E1)
+            val absEpRegex = Regex(
+                """(?i)(?:ep|episode|e|#|\s|^)0*${ugcLookupEp}(?:[^\d]|$)"""
+            )
+            val otherSeasonTagRegex = Regex("""(?i)(?:s|season\s*)0*(\d+)\s*(?:ep|episode|e)""")
 
             var matchedItem: JSONObject? = null
+            var positionalCandidate: JSONObject? = null
+
             for (page in pagesToTry) {
                 val dlJson = runCatching {
                     makeOfficialRequest(
@@ -218,23 +292,52 @@ class MovieBoxNativeResolver(context: Context) {
                 val items = dlJson?.optJSONObject("data")?.optJSONArray("items") ?: continue
                 for (idx in 0 until items.length()) {
                     val item = items.optJSONObject(idx) ?: continue
-                    val itemEp = listOf("episode", "ep", "episodeNumber", "order", "seq")
-                        .firstNotNullOfOrNull { key -> item.optString(key).toIntOrNull() }
-                    if (itemEp == targetEp) {
-                        matchedItem = item
-                        break
+                    val collectionPos = (page - 1) * 50 + idx + 1
+                    if (collectionPos == ugcLookupEp && positionalCandidate == null) {
+                        positionalCandidate = item
                     }
+
+                    val itemSe = listOf("se", "season", "seasonNum", "seasonNumber")
+                        .firstNotNullOfOrNull { key -> item.optString(key).toIntOrNull()?.takeIf { it > 0 } }
+                    val itemEp = listOf("episode", "ep", "episodeNumber", "order", "seq")
+                        .firstNotNullOfOrNull { key -> item.optString(key).toIntOrNull()?.takeIf { it > 0 } }
                     val epTitle = item.optString("epTitle")
                     val title = item.optString("title")
-                    if (epRegex.containsMatchIn(epTitle) || epRegex.containsMatchIn(title)) {
-                        matchedItem = item
-                        break
+
+                    // 1) Explicit Season + Episode match (e.g. se=2, ep=1 or "S02E01")
+                    if (targetSe > 1) {
+                        if (itemSe == targetSe && itemEp == targetEp) {
+                            matchedItem = item
+                            break
+                        }
+                        if (strictSeasonEpRegex.containsMatchIn(epTitle) || strictSeasonEpRegex.containsMatchIn(title)) {
+                            matchedItem = item
+                            break
+                        }
+                    }
+
+                    // 2) Continuous / flat episode match (e.g. ep=25 for S2E1, or ep=1 for S1E1)
+                    val titleSeasonNum = otherSeasonTagRegex.find(epTitle)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                        ?: otherSeasonTagRegex.find(title)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    val hasConflictingSeason = (itemSe != null && itemSe != targetSe && ugcLookupEp == targetEp) ||
+                        (titleSeasonNum != null && titleSeasonNum != targetSe && ugcLookupEp == targetEp)
+
+                    if (!hasConflictingSeason) {
+                        if (itemEp == ugcLookupEp) {
+                            matchedItem = item
+                            break
+                        }
+                        if (absEpRegex.containsMatchIn(epTitle) || absEpRegex.containsMatchIn(title)) {
+                            matchedItem = item
+                            break
+                        }
                     }
                 }
-                if (matchedItem == null && targetEp == 1 && page == 1 && items.length() > 0) {
-                    matchedItem = items.optJSONObject(0)
-                }
                 if (matchedItem != null) break
+            }
+
+            if (matchedItem == null) {
+                matchedItem = positionalCandidate
             }
 
             val resources = matchedItem?.optJSONArray("resources")
@@ -243,7 +346,9 @@ class MovieBoxNativeResolver(context: Context) {
             }
         }
 
-        if ((!isSeries || targetEp == 1) && !ugcVideoId.isNullOrBlank()) {
+        // IMPORTANT: /ugc/video/first-by-subject is strictly the very first video of the entire subject (S1E1).
+        // Never use it for Season 2+, or Episode 2+!
+        if ((!isSeries || isFirstEpisodeOfSeries) && !ugcVideoId.isNullOrBlank()) {
             val ugcDlJson = runCatching {
                 makeOfficialRequest("GET", "/wefeed-mobile-bff/ugc/video/download", mapOf("ugcVideoId" to ugcVideoId))
             }.getOrNull()
@@ -258,7 +363,7 @@ class MovieBoxNativeResolver(context: Context) {
 
         // 4. Engine 2: Cloud Sniffer Engine (/subject-api/resource -> /sniff/config) if still sparse
         if (discovered.isEmpty()) {
-            val page = maxOf(0, (targetEp - 1) / 20)
+            val page = maxOf(0, (primaryPlayEp - 1) / 20)
             val resJson = runCatching {
                 makeOfficialRequest(
                     "GET",
@@ -272,7 +377,7 @@ class MovieBoxNativeResolver(context: Context) {
                 for (i in 0 until resItems.length()) {
                     val it = resItems.optJSONObject(i) ?: continue
                     val itEp = it.optString("ep").toIntOrNull() ?: it.optString("episode").toIntOrNull() ?: 0
-                    if (!isSeries || itEp == targetEp || itEp == 0) {
+                    if (!isSeries || itEp == primaryPlayEp || (!isSeries && itEp == 0)) {
                         val sUrl = it.optString("sourceUrl").ifBlank { it.optString("resourceLink") }
                         if (sUrl.isNotBlank() && !isDummyUrl(sUrl)) {
                             val sniffed = sniffConfigUrl(sUrl, subjectId)
@@ -308,7 +413,8 @@ class MovieBoxNativeResolver(context: Context) {
     suspend fun resolveCaptions(
         subjectId: String,
         season: Int,
-        episode: Int
+        episode: Int,
+        absoluteEpisode: Int? = null
     ): List<CaptionTrack> = withContext(Dispatchers.IO) {
         if (subjectId.isBlank()) return@withContext emptyList()
         val tracks = mutableListOf<CaptionTrack>()
@@ -317,7 +423,23 @@ class MovieBoxNativeResolver(context: Context) {
         val detailJson = runCatching {
             makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/get", mapOf("subjectId" to subjectId))
         }.getOrNull()
-        val detectors = detailJson?.optJSONObject("data")?.optJSONArray("resourceDetectors")
+        val detailData = detailJson?.optJSONObject("data")
+        val subjectObj = detailData?.optJSONObject("subject") ?: detailData
+        val nativeSeasons = if (detailData != null) {
+            extractSeasonsFromData(detailData, subjectObj)
+        } else {
+            emptyList()
+        }
+        val isSeries = season > 0 || episode > 0
+        val targetSe = if (isSeries) season.coerceAtLeast(1) else 0
+        val targetEp = if (isSeries) episode.coerceAtLeast(1) else 1
+        val effectiveAbsEp = if (isSeries) (absoluteEpisode ?: targetEp).coerceAtLeast(targetEp) else 1
+        val isFlattenedOnNative = isSeries && targetSe > 1 &&
+            (nativeSeasons.size <= 1 || nativeSeasons.none { it.season == targetSe })
+        val primarySe = if (isFlattenedOnNative && effectiveAbsEp > 1) 1 else targetSe
+        val primaryEp = if (isFlattenedOnNative && effectiveAbsEp > 1) effectiveAbsEp else targetEp
+
+        val detectors = detailData?.optJSONArray("resourceDetectors")
         val resourceIds = mutableListOf<String>()
         if (detectors != null) {
             for (i in 0 until detectors.length()) {
@@ -327,33 +449,43 @@ class MovieBoxNativeResolver(context: Context) {
         }
         if (resourceIds.isEmpty()) resourceIds.add("0")
 
-        for (rId in resourceIds.take(2)) {
-            val params = mutableMapOf("subjectId" to subjectId, "resourceId" to rId)
-            if (season > 0 || episode > 0) {
-                params["se"] = season.coerceAtLeast(1).toString()
-                params["ep"] = episode.coerceAtLeast(1).toString()
-            }
-            val subJson = runCatching {
-                makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/get-ext-captions", params)
-            }.getOrNull() ?: continue
-            val subData = subJson.optJSONObject("data")
-            val list = subData?.optJSONArray("extCaptions") ?: subData?.optJSONArray("list") ?: continue
-            for (i in 0 until list.length()) {
-                val item = list.optJSONObject(i) ?: continue
-                val url = item.optString("url")
-                if (url.isNotBlank() && seen.add(url)) {
-                    tracks.add(
-                        CaptionTrack(
-                            id = item.optString("id").ifBlank { url.hashCode().toString() },
-                            language = item.optString("lanName").ifBlank { item.optString("language").ifBlank { "English" } },
-                            code = item.optString("lan").ifBlank { "en" },
-                            url = url,
-                            size = item.optString("size").takeIf { it.isNotBlank() }
+        suspend fun fetchCaptionsFor(reqSe: Int, reqEp: Int) {
+            for (rId in resourceIds.take(2)) {
+                val params = mutableMapOf("subjectId" to subjectId, "resourceId" to rId)
+                if (isSeries) {
+                    params["se"] = reqSe.coerceAtLeast(1).toString()
+                    params["ep"] = reqEp.coerceAtLeast(1).toString()
+                }
+                val subJson = runCatching {
+                    makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/get-ext-captions", params)
+                }.getOrNull() ?: continue
+                val subData = subJson.optJSONObject("data")
+                val list = subData?.optJSONArray("extCaptions") ?: subData?.optJSONArray("list") ?: continue
+                for (i in 0 until list.length()) {
+                    val item = list.optJSONObject(i) ?: continue
+                    val url = item.optString("url")
+                    if (url.isNotBlank() && seen.add(url)) {
+                        tracks.add(
+                            CaptionTrack(
+                                id = item.optString("id").ifBlank { url.hashCode().toString() },
+                                language = item.optString("lanName").ifBlank { item.optString("language").ifBlank { "English" } },
+                                code = item.optString("lan").ifBlank { "en" },
+                                url = url,
+                                size = item.optString("size").takeIf { it.isNotBlank() }
+                            )
                         )
-                    )
+                    }
                 }
             }
         }
+
+        fetchCaptionsFor(primarySe, primaryEp)
+        if (tracks.isEmpty() && isSeries && targetSe > 1 && primarySe == 1 && nativeSeasons.any { it.season == targetSe }) {
+            fetchCaptionsFor(targetSe, targetEp)
+        } else if (tracks.isEmpty() && isSeries && targetSe > 1 && primarySe != 1 && effectiveAbsEp > 1) {
+            fetchCaptionsFor(1, effectiveAbsEp)
+        }
+
         tracks
     }
 
@@ -496,7 +628,14 @@ class MovieBoxNativeResolver(context: Context) {
         val coverUrl = subjectObj.optJSONObject("cover")?.optString("url")
             ?.takeIf { it.isNotBlank() }
             ?: subjectObj.optString("cover").takeIf { it.startsWith("http") }.orEmpty()
-        val subjectType = subjectObj.optInt("subjectType", 1)
+        val parsedSeasons = extractSeasonsFromData(data, subjectObj)
+        val rawSubjectType = subjectObj.optInt("subjectType", subjectObj.optInt("subject_type", 1))
+        val isSeriesDetected = rawSubjectType == 2 ||
+            parsedSeasons.isNotEmpty() ||
+            subjectObj.optInt("season", 0) > 0 ||
+            subjectObj.optInt("totalEpisodes", 0) > 0 ||
+            subjectObj.optString("type").equals("Series", ignoreCase = true)
+        val subjectType = if (isSeriesDetected) 2 else rawSubjectType
 
         val dubsArr = data.optJSONArray("dubs") ?: subjectObj.optJSONArray("dubs")
         val dubs = buildList {
@@ -543,49 +682,38 @@ class MovieBoxNativeResolver(context: Context) {
             country = subjectObj.optString("countryName").takeUnless { it == "null" }.orEmpty(),
             cover = coverUrl,
             detailPath = subjectObj.optString("detailPath").takeIf { it.isNotBlank() && it != "null" },
-            dubs = dubs.takeIf { it.isNotEmpty() }
+            dubs = dubs.takeIf { it.isNotEmpty() },
+            seasons = parsedSeasons.takeIf { it.isNotEmpty() }
         )
     }
 
     suspend fun getEpisodesNative(subjectId: String): EpisodesResponse? = withContext(Dispatchers.IO) {
         if (subjectId.isBlank()) return@withContext null
-        val respJson = runCatching {
+        val mobileJson = runCatching {
             makeOfficialRequest("GET", "/wefeed-mobile-bff/subject-api/get", mapOf("subjectId" to subjectId))
-        }.getOrNull() ?: runCatching {
-            makeH5GetRequest("/wefeed-h5-bff/web/subject/detail", mapOf("subjectId" to subjectId))
-        }.getOrNull() ?: return@withContext null
-
-        val data = respJson.optJSONObject("data") ?: return@withContext null
-        val subjectObj = data.optJSONObject("subject")
-        val seasonsArr = data.optJSONObject("resource")?.optJSONArray("seasons")
-            ?: subjectObj?.optJSONObject("resource")?.optJSONArray("seasons")
-            ?: data.optJSONArray("seasons")
-            ?: subjectObj?.optJSONArray("seasons")
+        }.getOrNull()
         val seasons = mutableListOf<SeasonInfo>()
-        if (seasonsArr != null) {
-            for (i in 0 until seasonsArr.length()) {
-                val s = seasonsArr.optJSONObject(i) ?: continue
-                val seNum = s.optInt("se", s.optInt("season", i + 1))
-                val maxEp = s.optInt("maxEp", s.optInt("episode_count", 0))
-                val resArr = s.optJSONArray("resolutions")
-                val resList = buildList {
-                    if (resArr != null) {
-                        for (r in 0 until resArr.length()) {
-                            val ro = resArr.optJSONObject(r) ?: continue
-                            add(
-                                SeasonResolution(
-                                    resolution = ro.optInt("resolution", 0),
-                                    epNum = ro.optInt("epNum", maxEp)
-                                )
-                            )
-                        }
-                    }
-                }
-                if (maxEp > 0) {
-                    seasons.add(SeasonInfo(season = seNum, episodeCount = maxEp, resolutions = resList.ifEmpty { null }))
-                }
+        if (mobileJson != null) {
+            val data = mobileJson.optJSONObject("data")
+            val subjectObj = data?.optJSONObject("subject") ?: data
+            if (data != null) {
+                seasons.addAll(extractSeasonsFromData(data, subjectObj))
             }
         }
+
+        // If Mobile BFF did not return seasons array, try H5 Web BFF /web/subject/detail
+        if (seasons.isEmpty()) {
+            val h5Json = runCatching {
+                makeH5GetRequest("/wefeed-h5-bff/web/subject/detail", mapOf("subjectId" to subjectId))
+            }.getOrNull()
+            val h5Data = h5Json?.optJSONObject("data")
+            val h5Subject = h5Data?.optJSONObject("subject") ?: h5Data
+            if (h5Data != null) {
+                seasons.addAll(extractSeasonsFromData(h5Data, h5Subject))
+            }
+        }
+
+        // Fallback to UGC collection video count
         if (seasons.isEmpty()) {
             val ugcFirst = runCatching {
                 makeOfficialRequest("GET", "/wefeed-mobile-bff/ugc/video/first-by-subject", mapOf("subjectId" to subjectId))
@@ -597,7 +725,108 @@ class MovieBoxNativeResolver(context: Context) {
                 seasons.add(SeasonInfo(season = 1, episodeCount = videoNum))
             }
         }
-        EpisodesResponse(subjectId = subjectId, seasons = seasons)
+
+        // Fallback to /wefeed-mobile-bff/subject-api/resource episode listing
+        if (seasons.isEmpty()) {
+            val resJson = runCatching {
+                makeOfficialRequest(
+                    "GET",
+                    "/wefeed-mobile-bff/subject-api/resource",
+                    mapOf("subjectId" to subjectId, "page" to "0", "perPage" to "50", "pagerMode" to "0")
+                )
+            }.getOrNull()
+            val resData = resJson?.optJSONObject("data")
+            val totalCount = resData?.optInt("total", resData.optInt("totalCount", 0)) ?: 0
+            val listArr = resData?.optJSONArray("list") ?: resData?.optJSONArray("items")
+            val maxEpInList = buildList {
+                if (listArr != null) {
+                    for (i in 0 until listArr.length()) {
+                        val item = listArr.optJSONObject(i) ?: continue
+                        val ep = item.optInt("ep", item.optInt("episode", i + 1))
+                        if (ep > 0) add(ep)
+                    }
+                }
+            }.maxOrNull() ?: 0
+            val finalEpCount = maxOf(totalCount, maxEpInList, listArr?.length() ?: 0)
+            if (finalEpCount > 0) {
+                seasons.add(SeasonInfo(season = 1, episodeCount = finalEpCount))
+            }
+        }
+
+        EpisodesResponse(
+            subjectId = subjectId,
+            seasons = seasons.distinctBy { it.season }.sortedBy { it.season }
+        )
+    }
+
+    private fun extractSeasonsFromData(data: JSONObject, subjectObj: JSONObject?): List<SeasonInfo> {
+        val seasonsArr = data.optJSONObject("resource")?.optJSONArray("seasons")
+            ?: subjectObj?.optJSONObject("resource")?.optJSONArray("seasons")
+            ?: data.optJSONArray("seasons")
+            ?: subjectObj?.optJSONArray("seasons")
+            ?: data.optJSONArray("seasonList")
+            ?: subjectObj?.optJSONArray("seasonList")
+        val seasons = mutableListOf<SeasonInfo>()
+        if (seasonsArr != null) {
+            for (i in 0 until seasonsArr.length()) {
+                val s = seasonsArr.optJSONObject(i) ?: continue
+                val seNum = listOf("se", "season", "seasonNum", "season_number")
+                    .firstNotNullOfOrNull { key -> s.optInt(key, -1).takeIf { it > 0 } }
+                    ?: (i + 1)
+                val resArr = s.optJSONArray("resolutions")
+                var maxEpFromRes = 0
+                val resList = buildList {
+                    if (resArr != null) {
+                        for (r in 0 until resArr.length()) {
+                            val ro = resArr.optJSONObject(r) ?: continue
+                            val epN = ro.optInt("epNum", ro.optInt("maxEp", 0))
+                            if (epN > maxEpFromRes) maxEpFromRes = epN
+                            add(
+                                SeasonResolution(
+                                    resolution = ro.optInt("resolution", 0),
+                                    epNum = epN
+                                )
+                            )
+                        }
+                    }
+                }
+                val allEpStr = s.optString("allEp").trim()
+                val maxEpFromAllEp = if (allEpStr.isNotBlank() && allEpStr != "null") {
+                    allEpStr.split(",", "-", "~", " ")
+                        .mapNotNull { it.trim().toIntOrNull() }
+                        .maxOrNull() ?: 0
+                } else 0
+                val epArrLen = (s.optJSONArray("episodes") ?: s.optJSONArray("epList"))?.length() ?: 0
+                val rawMaxEp = listOf("maxEp", "episode_count", "episodeCount", "totalEp", "totalEpisodes", "epNum", "count")
+                    .firstNotNullOfOrNull { key -> s.optInt(key, 0).takeIf { it > 0 } }
+                    ?: 0
+                val maxEp = maxOf(rawMaxEp, maxEpFromRes, maxEpFromAllEp, epArrLen)
+                if (maxEp > 0) {
+                    seasons.add(
+                        SeasonInfo(
+                            season = seNum,
+                            episodeCount = maxEp,
+                            resolutions = resList.ifEmpty { null }
+                        )
+                    )
+                }
+            }
+        }
+        if (seasons.isEmpty()) {
+            val subjectEpCount = listOf("totalEpisodes", "episodeCount", "maxEp", "episode_count")
+                .firstNotNullOfOrNull { key ->
+                    subjectObj?.optInt(key, 0)?.takeIf { it > 0 }
+                        ?: data.optInt(key, 0).takeIf { it > 0 }
+                } ?: 0
+            val subjectSeasonCount = subjectObj?.optInt("season", 0)?.takeIf { it > 0 } ?: 0
+            if (subjectEpCount > 0) {
+                val seCount = subjectSeasonCount.coerceAtLeast(1)
+                for (se in 1..seCount) {
+                    seasons.add(SeasonInfo(season = se, episodeCount = subjectEpCount))
+                }
+            }
+        }
+        return seasons.distinctBy { it.season }.sortedBy { it.season }
     }
 
     suspend fun getHomeFeedNative(): HomeFeed? = withContext(Dispatchers.IO) {

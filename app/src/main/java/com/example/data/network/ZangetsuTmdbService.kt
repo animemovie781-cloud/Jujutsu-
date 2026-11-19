@@ -236,6 +236,8 @@ object ZangetsuTmdbService {
             }
         }.take(4).joinToString(", ")
 
+        val seasons = if (isTv) extractTmdbSeasons(json) else emptyList()
+
         return DetailResponse(
             subjectId = "tmdb:${if (isTv) "tv" else "movie"}:$tmdbId",
             title = title,
@@ -246,12 +248,73 @@ object ZangetsuTmdbService {
             duration = if (runtimeMin > 0) (runtimeMin * 60).toString() else "",
             imdbRating = rating,
             genre = genres,
-            cover = backdrop ?: poster.orEmpty()
+            cover = backdrop ?: poster.orEmpty(),
+            seasons = seasons.ifEmpty { null }
         )
     }
 
     suspend fun fetchTmdbEpisodes(tmdbTvId: Int): EpisodesResponse? {
         val json = getJson("/tv/$tmdbTvId") ?: return null
+        val seasons = extractTmdbSeasons(json)
+        return EpisodesResponse(
+            subjectId = "tmdb:tv:$tmdbTvId",
+            seasons = seasons
+        )
+    }
+
+    /**
+     * Searches TMDB TV by title (and optional release year) and returns multi-season breakdown
+     * when a series on MovieBox/AniList is flattened into a single season (e.g., 1 Season 78 Eps -> 3 Seasons).
+     */
+    suspend fun searchTvSeasonsByTitle(title: String, year: String? = null): List<SeasonInfo> {
+        val cleanTitle = title
+            .replace(Regex("""(?i)\s*(?:season|part|cour|stage)\s*\d+.*$"""), "")
+            .replace(Regex("""(?i)\s*\d+(?:st|nd|rd|th)\s+season.*$"""), "")
+            .replace(Regex("""(?i)\s*\[.*?\]|\s*\(.*?\)"""), "")
+            .trim()
+        if (cleanTitle.length < 2) return emptyList()
+
+        val searchJson = getJson("/search/tv", mapOf("query" to cleanTitle, "page" to "1")) ?: return emptyList()
+        val results = searchJson.optJSONArray("results") ?: return emptyList()
+        if (results.length() == 0) return emptyList()
+
+        val targetNorm = cleanTitle.lowercase().replace(Regex("[^a-z0-9]"), "")
+        val targetYr = year?.take(4)?.toIntOrNull()
+        var bestId = -1
+        var bestScore = -1
+
+        for (i in 0 until minOf(results.length(), 8)) {
+            val obj = results.optJSONObject(i) ?: continue
+            val id = obj.optInt("id", -1)
+            if (id <= 0) continue
+            val name = obj.optString("name").lowercase().replace(Regex("[^a-z0-9]"), "")
+            val origName = obj.optString("original_name").lowercase().replace(Regex("[^a-z0-9]"), "")
+            val candYr = obj.optString("first_air_date").take(4).toIntOrNull()
+
+            var score = 0
+            if (name == targetNorm || origName == targetNorm) score += 100
+            else if (name.contains(targetNorm) || targetNorm.contains(name)) score += 65
+            else if (origName.isNotBlank() && (origName.contains(targetNorm) || targetNorm.contains(origName))) score += 55
+
+            if (targetYr != null && candYr != null) {
+                score += when {
+                    targetYr == candYr -> 30
+                    kotlin.math.abs(targetYr - candYr) <= 2 -> 15
+                    else -> -10
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestId = id
+            }
+        }
+
+        if (bestId <= 0 || bestScore < 45) return emptyList()
+        val tvJson = getJson("/tv/$bestId") ?: return emptyList()
+        return extractTmdbSeasons(tvJson)
+    }
+
+    private fun extractTmdbSeasons(json: JSONObject): List<SeasonInfo> {
         val seasonsArr = json.optJSONArray("seasons")
         val seasons = mutableListOf<SeasonInfo>()
         if (seasonsArr != null) {
@@ -259,21 +322,27 @@ object ZangetsuTmdbService {
                 val s = seasonsArr.optJSONObject(i) ?: continue
                 val seNum = s.optInt("season_number", 0)
                 val epCount = s.optInt("episode_count", 0)
+                val sName = s.optString("name").takeIf { it.isNotBlank() && it != "null" }
                 if (seNum > 0 && epCount > 0) {
-                    seasons.add(SeasonInfo(season = seNum, episodeCount = epCount))
+                    seasons.add(SeasonInfo(season = seNum, episodeCount = epCount, seasonName = sName))
                 }
             }
         }
         if (seasons.isEmpty()) {
+            val totalSeasons = json.optInt("number_of_seasons", 0)
             val totalEps = json.optInt("number_of_episodes", 0)
-            if (totalEps > 0) {
+            if (totalSeasons > 0) {
+                val perSeason = if (totalEps >= totalSeasons) (totalEps / totalSeasons).coerceAtLeast(1) else 10
+                for (se in 1..totalSeasons) {
+                    seasons.add(SeasonInfo(season = se, episodeCount = perSeason))
+                }
+            } else if (totalEps > 0) {
                 seasons.add(SeasonInfo(season = 1, episodeCount = totalEps))
+            } else {
+                seasons.add(SeasonInfo(season = 1, episodeCount = 12))
             }
         }
-        return EpisodesResponse(
-            subjectId = "tmdb:tv:$tmdbTvId",
-            seasons = seasons.sortedBy { it.season }
-        )
+        return seasons.sortedBy { it.season }
     }
 
     suspend fun discoverByGenre(genreName: String, page: Int = 1): List<MediaSummary> = coroutineScope {

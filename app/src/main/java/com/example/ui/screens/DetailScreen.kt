@@ -357,6 +357,18 @@ private fun DetailContent(
                             text = "${durationSec / 60} min"
                         )
                     }
+                    val loadedSeasons = (episodesResult as? ApiResult.Success)?.data?.seasons
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: detail.seasons.orEmpty()
+                    if (detail.isSeries && loadedSeasons.isNotEmpty()) {
+                        val totalEps = loadedSeasons.sumOf { it.episodeCount }
+                        val seasonLabel = if (loadedSeasons.size == 1) "1 Season" else "${loadedSeasons.size} Seasons"
+                        MetaPill(
+                            icon = Icons.Filled.Tv,
+                            iconTint = CinemaRed,
+                            text = if (totalEps > 0) "$seasonLabel • $totalEps Eps" else seasonLabel
+                        )
+                    }
                 }
 
                 if (!detail.genre.isNullOrBlank()) {
@@ -382,7 +394,7 @@ private fun DetailContent(
                             "Resume S${resumeHistory.season} E${resumeHistory.episode}"
                         resumeHistory != null && resumeHistory.positionMs > 5000L ->
                             "Resume (${formatTimeMs(resumeHistory.positionMs)})"
-                        detail.isSeries -> "Watch S1 E1"
+                        detail.isSeries -> "Watch S${selectedSeason.coerceAtLeast(1)} E1"
                         else -> "Play Movie"
                     }
                     Button(
@@ -391,7 +403,7 @@ private fun DetailContent(
                             if (playableSubjectId == null) {
                                 onSearchAlternative()
                             } else if (detail.isSeries) {
-                                val se = resumeHistory?.season?.takeIf { it > 0 } ?: selectedSeason
+                                val se = resumeHistory?.season?.takeIf { it > 0 } ?: selectedSeason.coerceAtLeast(1)
                                 val ep = resumeHistory?.episode?.takeIf { it > 0 } ?: 1
                                 onPlay(se, ep)
                             } else {
@@ -523,7 +535,15 @@ private fun DetailContent(
         }
 
         // Season & Episode Selector (Series)
-        if (detail.isSeries) {
+        val hasSeriesData = detail.isSeries ||
+            !detail.seasons.isNullOrEmpty() ||
+            ((episodesResult as? ApiResult.Success)?.data?.seasons?.isNotEmpty() == true)
+
+        if (hasSeriesData) {
+            val effectiveSeasons = ((episodesResult as? ApiResult.Success)?.data?.seasons
+                ?.takeIf { it.isNotEmpty() }
+                ?: detail.seasons.orEmpty())
+
             item {
                 Spacer(modifier = Modifier.height(24.dp))
                 Row(
@@ -533,7 +553,20 @@ private fun DetailContent(
                         .fillMaxWidth()
                         .padding(horizontal = 18.dp)
                 ) {
-                    Text("Seasons & Episodes", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.Tv,
+                            contentDescription = null,
+                            tint = CinemaRed,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Seasons & Episodes",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = TextPrimary
+                        )
+                    }
                     if (isResolvingStream) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             CircularProgressIndicator(
@@ -548,10 +581,10 @@ private fun DetailContent(
                                 color = TextSecondary
                             )
                         }
-                    } else if (!playableSubjectId.isNullOrBlank() && episodesResult is ApiResult.Success) {
-                        val activeSe = episodesResult.data.seasons.firstOrNull { it.season == selectedSeason }
-                            ?: episodesResult.data.seasons.firstOrNull()
-                        if (activeSe != null && activeSe.episodeCount > 0) {
+                    } else if (!playableSubjectId.isNullOrBlank() && effectiveSeasons.isNotEmpty()) {
+                        val activeSe = effectiveSeasons.firstOrNull { it.season == selectedSeason }
+                            ?: effectiveSeasons.first()
+                        if (activeSe.episodeCount > 0) {
                             TextButton(
                                 onClick = { onDownloadSeason(activeSe.season, activeSe.episodeCount) },
                                 modifier = Modifier.testTag("detail_download_season_button")
@@ -619,6 +652,196 @@ private fun DetailContent(
             }
 
             when {
+                effectiveSeasons.isNotEmpty() -> {
+                    val activeSeasonInfo: SeasonInfo = effectiveSeasons.firstOrNull { it.season == selectedSeason }
+                        ?: effectiveSeasons.first()
+                    val epCount = activeSeasonInfo.episodeCount.coerceAtLeast(1)
+
+                    // Horizontal Season Selector Chips (Always visible for 1 or more seasons)
+                    item {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 18.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.testTag("season_selector_row")
+                        ) {
+                            items(effectiveSeasons, key = { it.season }) { season ->
+                                val isSel = season.season == activeSeasonInfo.season
+                                FilterChip(
+                                    selected = isSel,
+                                    onClick = { onSelectSeason(season.season) },
+                                    label = {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(vertical = 4.dp)
+                                        ) {
+                                            Text(
+                                                text = "Season ${season.season}",
+                                                style = MaterialTheme.typography.labelLarge.copy(
+                                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
+                                                )
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Surface(
+                                                color = if (isSel) Color.Black.copy(alpha = 0.25f) else ObsidianElevated,
+                                                shape = RoundedCornerShape(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${season.episodeCount} EP",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (isSel) Color.White else TextSecondary,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = CinemaRed,
+                                        selectedLabelColor = Color.White,
+                                        containerColor = ObsidianSurface,
+                                        labelColor = TextPrimary
+                                    ),
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = isSel,
+                                        borderColor = ObsidianCardBorder,
+                                        selectedBorderColor = CinemaRed
+                                    ),
+                                    modifier = Modifier.testTag("season_chip_${season.season}")
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
+
+                    // Active Season Banner Card showing current Season number, episode count & sort button
+                    item {
+                        Surface(
+                            color = ObsidianSurface,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, ObsidianCardBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp)
+                                .testTag("active_season_header")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Surface(
+                                        color = CinemaRed.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "S${activeSeasonInfo.season}",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                            color = CinemaRed,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column {
+                                        Text(
+                                            text = "Season ${activeSeasonInfo.season}",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = TextPrimary
+                                        )
+                                        Text(
+                                            text = "$epCount ${if (epCount == 1) "Episode" else "Episodes"} available",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = TextSecondary
+                                        )
+                                    }
+                                }
+
+                                TextButton(
+                                    onClick = { newestFirst = !newestFirst },
+                                    modifier = Modifier.testTag("episode_sort_toggle")
+                                ) {
+                                    Icon(
+                                        Icons.Filled.SwapVert,
+                                        contentDescription = if (newestFirst) "Oldest first" else "Newest first",
+                                        tint = if (newestFirst) CinemaRed else TextSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (newestFirst) "Newest" else "Ep 1–$epCount",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (newestFirst) CinemaRed else TextSecondary
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+
+                    if (epCount > chunkSize) {
+                        val totalChunks = ((epCount - 1) / chunkSize) + 1
+                        val safeChunk = selectedChunk.coerceIn(0, totalChunks - 1)
+                        item {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 18.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                items(totalChunks) { chunkIdx ->
+                                    val start = chunkIdx * chunkSize + 1
+                                    val end = minOf(epCount, (chunkIdx + 1) * chunkSize)
+                                    val isSelectedChunk = chunkIdx == safeChunk
+                                    FilterChip(
+                                        selected = isSelectedChunk,
+                                        onClick = { selectedChunk = chunkIdx },
+                                        label = { Text("EP $start–$end") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = ObsidianElevated,
+                                            selectedLabelColor = Color.White,
+                                            containerColor = ObsidianSurface,
+                                            labelColor = TextSecondary
+                                        ),
+                                        border = FilterChipDefaults.filterChipBorder(
+                                            enabled = true,
+                                            selected = isSelectedChunk,
+                                            borderColor = ObsidianCardBorder,
+                                            selectedBorderColor = Color.White.copy(alpha = 0.5f)
+                                        )
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                        }
+                    }
+
+                    val rangeStart = if (epCount > chunkSize) selectedChunk.coerceIn(0, ((epCount - 1) / chunkSize)) * chunkSize + 1 else 1
+                    val rangeEnd = if (epCount > chunkSize) minOf(epCount, rangeStart + chunkSize - 1) else epCount
+                    val visibleEpisodes = if (rangeEnd >= rangeStart) {
+                        val list = (rangeStart..rangeEnd).toList()
+                        if (newestFirst) list.asReversed() else list
+                    } else emptyList()
+
+                    items(visibleEpisodes, key = { "S${activeSeasonInfo.season}_E$it" }) { epNum ->
+                        val epHistory = episodeHistoryMap["${activeSeasonInfo.season}_$epNum"]
+                        val epDownload = downloadMap["${activeSeasonInfo.season}_$epNum"]
+                        val maxRes = activeSeasonInfo.resolutions
+                            ?.filter { it.epNum >= epNum }
+                            ?.maxOfOrNull { it.resolution }
+                        EpisodeRowCard(
+                            season = activeSeasonInfo.season,
+                            episode = epNum,
+                            maxResolution = maxRes,
+                            history = epHistory,
+                            downloadItem = epDownload,
+                            canDownload = !playableSubjectId.isNullOrBlank(),
+                            onClick = { onPlay(activeSeasonInfo.season, epNum) },
+                            onDownloadClick = { onDownloadSingle(activeSeasonInfo.season, epNum) },
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 5.dp)
+                        )
+                    }
+                }
                 episodesResult is ApiResult.Loading || episodesResult == null -> {
                     item {
                         Box(
@@ -636,132 +859,13 @@ private fun DetailContent(
                         ErrorStatePanel(error = episodesResult, onRetry = onRetryEpisodes)
                     }
                 }
-                episodesResult is ApiResult.Success -> {
-                    val seasons = episodesResult.data.seasons
-                    if (seasons.isEmpty()) {
-                        item {
-                            EmptyStatePanel(
-                                title = "No Episodes Available",
-                                subtitle = "No season or episode listings were returned for this series yet.",
-                                icon = Icons.Filled.Tv
-                            )
-                        }
-                    } else {
-                        val activeSeasonInfo: SeasonInfo = seasons.firstOrNull { it.season == selectedSeason }
-                            ?: seasons.first()
-
-                        item {
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 18.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                items(seasons, key = { it.season }) { season ->
-                                    val isSel = season.season == activeSeasonInfo.season
-                                    FilterChip(
-                                        selected = isSel,
-                                        onClick = { onSelectSeason(season.season) },
-                                        label = {
-                                            Text("Season ${season.season} (${season.episodeCount})")
-                                        },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = CinemaRed,
-                                            selectedLabelColor = Color.White,
-                                            containerColor = ObsidianSurface,
-                                            labelColor = TextSecondary
-                                        ),
-                                        border = FilterChipDefaults.filterChipBorder(
-                                            enabled = true,
-                                            selected = isSel,
-                                            borderColor = ObsidianCardBorder,
-                                            selectedBorderColor = CinemaRed
-                                        ),
-                                        modifier = Modifier.testTag("season_chip_${season.season}")
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(12.dp))
-                        }
-
-                        val epCount = activeSeasonInfo.episodeCount.coerceAtLeast(0)
-
-                        if (epCount > chunkSize) {
-                            val totalChunks = ((epCount - 1) / chunkSize) + 1
-                            val safeChunk = selectedChunk.coerceIn(0, totalChunks - 1)
-                            item {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    LazyRow(
-                                        contentPadding = PaddingValues(start = 18.dp, end = 8.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        items(totalChunks) { chunkIdx ->
-                                            val start = chunkIdx * chunkSize + 1
-                                            val end = minOf(epCount, (chunkIdx + 1) * chunkSize)
-                                            val isSelectedChunk = chunkIdx == safeChunk
-                                            FilterChip(
-                                                selected = isSelectedChunk,
-                                                onClick = { selectedChunk = chunkIdx },
-                                                label = { Text("$start–$end") },
-                                                colors = FilterChipDefaults.filterChipColors(
-                                                    selectedContainerColor = ObsidianElevated,
-                                                    selectedLabelColor = Color.White,
-                                                    containerColor = ObsidianSurface,
-                                                    labelColor = TextSecondary
-                                                ),
-                                                border = FilterChipDefaults.filterChipBorder(
-                                                    enabled = true,
-                                                    selected = isSelectedChunk,
-                                                    borderColor = ObsidianCardBorder,
-                                                    selectedBorderColor = Color.White.copy(alpha = 0.5f)
-                                                )
-                                            )
-                                        }
-                                    }
-                                    IconButton(
-                                        onClick = { newestFirst = !newestFirst },
-                                        modifier = Modifier
-                                            .padding(end = 10.dp)
-                                            .testTag("episode_sort_toggle")
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.SwapVert,
-                                            contentDescription = if (newestFirst) "Oldest first" else "Newest first",
-                                            tint = if (newestFirst) CinemaRed else TextSecondary
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(8.dp))
-                            }
-                        }
-
-                        val rangeStart = if (epCount > chunkSize) selectedChunk.coerceIn(0, ((epCount - 1) / chunkSize)) * chunkSize + 1 else 1
-                        val rangeEnd = if (epCount > chunkSize) minOf(epCount, rangeStart + chunkSize - 1) else epCount
-                        val visibleEpisodes = if (rangeEnd >= rangeStart) {
-                            val list = (rangeStart..rangeEnd).toList()
-                            if (newestFirst) list.asReversed() else list
-                        } else emptyList()
-
-                        items(visibleEpisodes, key = { "S${activeSeasonInfo.season}_E$it" }) { epNum ->
-                            val epHistory = episodeHistoryMap["${activeSeasonInfo.season}_$epNum"]
-                            val epDownload = downloadMap["${activeSeasonInfo.season}_$epNum"]
-                            val maxRes = activeSeasonInfo.resolutions
-                                ?.filter { it.epNum >= epNum }
-                                ?.maxOfOrNull { it.resolution }
-                            EpisodeRowCard(
-                                season = activeSeasonInfo.season,
-                                episode = epNum,
-                                maxResolution = maxRes,
-                                history = epHistory,
-                                downloadItem = epDownload,
-                                canDownload = !playableSubjectId.isNullOrBlank(),
-                                onClick = { onPlay(activeSeasonInfo.season, epNum) },
-                                onDownloadClick = { onDownloadSingle(activeSeasonInfo.season, epNum) },
-                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 5.dp)
-                            )
-                        }
+                else -> {
+                    item {
+                        EmptyStatePanel(
+                            title = "No Episodes Available",
+                            subtitle = "No season or episode listings were returned for this series yet.",
+                            icon = Icons.Filled.Tv
+                        )
                     }
                 }
             }

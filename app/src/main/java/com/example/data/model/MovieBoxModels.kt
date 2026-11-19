@@ -119,10 +119,17 @@ data class DetailResponse(
     @SerializedName("language") val language: String? = null,
     @SerializedName("cover") val cover: String? = null,
     @SerializedName("detail_path") val detailPath: String? = null,
-    @SerializedName("dubs") val dubs: List<DubOption>? = null
+    @SerializedName("dubs") val dubs: List<DubOption>? = null,
+    @SerializedName("seasons") val seasons: List<SeasonInfo>? = null
 ) {
     val isSeries: Boolean
-        get() = subjectType == 2 || type.equals("Series", ignoreCase = true)
+        get() = subjectType == 2 ||
+            type.equals("Series", ignoreCase = true) ||
+            type.equals("TV", ignoreCase = true) ||
+            type.equals("Anime", ignoreCase = true) ||
+            !seasons.isNullOrEmpty() ||
+            subjectId?.startsWith("tmdb:tv:") == true ||
+            (subjectId?.startsWith("anilist:") == true && !type.equals("Movie", ignoreCase = true))
 }
 
 data class DubOption(
@@ -145,7 +152,9 @@ data class EpisodesResponse(
 data class SeasonInfo(
     @SerializedName("season") val season: Int = 1,
     @SerializedName("episode_count") val episodeCount: Int = 0,
-    @SerializedName("resolutions") val resolutions: List<SeasonResolution>? = null
+    @SerializedName("resolutions") val resolutions: List<SeasonResolution>? = null,
+    @SerializedName("season_name") val seasonName: String? = null,
+    @SerializedName("subject_id") val subjectId: String? = null
 )
 
 data class SeasonResolution(

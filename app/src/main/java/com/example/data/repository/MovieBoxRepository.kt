@@ -368,14 +368,25 @@ class MovieBoxRepository(
         if (!forceRefresh && cached != null && (now - cached.cachedAtMs) < metadataTtlMs) {
             return ApiResult.Success(cached.data)
         }
+        val summary = summaryCache[subjectId]
 
         if (subjectId.startsWith("anilist:")) {
             val aniId = subjectId.removePrefix("anilist:").toIntOrNull()
             val detail = aniId?.let { runCatching { ZangetsuAniListService.fetchAnimeDetail(it) }.getOrNull() }
-                ?: summaryCache[subjectId]?.toFallbackDetail()
+                ?: summary?.toFallbackDetail()
             return if (detail != null) {
-                detailCache[subjectId] = CacheEntry(detail, now)
-                ApiResult.Success(detail)
+                val merged = if (summary?.isSeries == true && !detail.isSeries) {
+                    detail.copy(
+                        subjectType = 2,
+                        type = "Series",
+                        seasons = detail.seasons ?: listOf(SeasonInfo(season = 1, episodeCount = (summary.episodeCount ?: 12).coerceAtLeast(1)))
+                    )
+                } else detail
+                detailCache[subjectId] = CacheEntry(merged, now)
+                if (!merged.seasons.isNullOrEmpty()) {
+                    episodesCache[subjectId] = CacheEntry(EpisodesResponse(subjectId, merged.seasons), now)
+                }
+                ApiResult.Success(merged)
             } else {
                 ApiResult.Error(ErrorKind.NOT_FOUND, "Anime metadata unavailable.")
             }
@@ -383,23 +394,53 @@ class MovieBoxRepository(
 
         if (subjectId.startsWith("tmdb:")) {
             val parts = subjectId.split(":")
-            val isTv = parts.getOrNull(1) == "tv"
+            val isTv = parts.getOrNull(1) == "tv" || summary?.isSeries == true
             val tmdbId = parts.getOrNull(2)?.toIntOrNull()
             val detail = tmdbId?.let { runCatching { ZangetsuTmdbService.fetchTmdbDetail(isTv, it) }.getOrNull() }
-                ?: summaryCache[subjectId]?.toFallbackDetail()
+                ?: summary?.toFallbackDetail()
             return if (detail != null) {
-                detailCache[subjectId] = CacheEntry(detail, now)
-                ApiResult.Success(detail)
+                val merged = if (isTv && !detail.isSeries) {
+                    detail.copy(
+                        subjectType = 2,
+                        type = "Series",
+                        seasons = detail.seasons ?: listOf(SeasonInfo(season = 1, episodeCount = (summary?.episodeCount ?: 12).coerceAtLeast(1)))
+                    )
+                } else detail
+                detailCache[subjectId] = CacheEntry(merged, now)
+                if (!merged.seasons.isNullOrEmpty()) {
+                    episodesCache[subjectId] = CacheEntry(EpisodesResponse(subjectId, merged.seasons), now)
+                }
+                ApiResult.Success(merged)
             } else {
                 ApiResult.Error(ErrorKind.NOT_FOUND, "Movie/Series metadata unavailable.")
             }
         }
 
         return try {
-            val nativeDetail = nativeResolver.getDetailNative(subjectId)
-                ?: summaryCache[subjectId]?.toFallbackDetail()
+            val rawDetail = nativeResolver.getDetailNative(subjectId)
+                ?: runCatching { api.getDetail(subjectId) }.getOrNull()
+                ?: summary?.toFallbackDetail()
                 ?: return ApiResult.Error(ErrorKind.NOT_FOUND, "Title details not found.")
+            val existingEnrichedSeasons = episodesCache[subjectId]?.data?.seasons?.takeIf { it.size > 1 }
+                ?: detailCache[subjectId]?.data?.seasons?.takeIf { it.size > 1 }
+                ?: detailCache.values.firstOrNull { entry ->
+                    entry.data.dubs?.any { it.subjectId == subjectId } == true &&
+                        (entry.data.seasons?.size ?: 0) > 1
+                }?.data?.seasons
+            val nativeDetail = when {
+                summary?.isSeries == true && !rawDetail.isSeries -> rawDetail.copy(
+                    subjectType = 2,
+                    type = "Series",
+                    seasons = existingEnrichedSeasons ?: rawDetail.seasons
+                )
+                existingEnrichedSeasons != null && existingEnrichedSeasons.size > (rawDetail.seasons?.size ?: 0) ->
+                    rawDetail.copy(seasons = existingEnrichedSeasons)
+                else -> rawDetail
+            }
             detailCache[subjectId] = CacheEntry(nativeDetail, now)
+            if ((nativeDetail.seasons?.size ?: 0) > 1) {
+                cacheSeasonsForSubject(subjectId, nativeDetail.seasons!!)
+            }
             ApiResult.Success(nativeDetail)
         } catch (t: Throwable) {
             mapException(t)
@@ -409,44 +450,245 @@ class MovieBoxRepository(
     suspend fun getEpisodes(subjectId: String, forceRefresh: Boolean = false): ApiResult<EpisodesResponse> {
         val now = System.currentTimeMillis()
         val cached = episodesCache[subjectId]
-        if (!forceRefresh && cached != null && (now - cached.cachedAtMs) < metadataTtlMs) {
+        if (!forceRefresh && cached != null && cached.data.seasons.size > 1 && (now - cached.cachedAtMs) < metadataTtlMs) {
             return ApiResult.Success(cached.data)
         }
 
+        val cachedDetailSeasons = detailCache[subjectId]?.data?.seasons?.takeIf { it.isNotEmpty() }
+        val summary = summaryCache[subjectId]
+
         if (subjectId.startsWith("anilist:")) {
             val aniId = subjectId.removePrefix("anilist:").toIntOrNull()
-            val aniEp = aniId?.let { runCatching { ZangetsuAniListService.fetchAnimeEpisodes(it) }.getOrNull() }
+            val rawAniEp = aniId?.let { runCatching { ZangetsuAniListService.fetchAnimeEpisodes(it) }.getOrNull() }
                 ?.takeIf { it.seasons.isNotEmpty() }
-                ?: summaryCache[subjectId]?.episodeCount?.takeIf { it > 0 }?.let { epCount ->
-                    EpisodesResponse(subjectId = subjectId, seasons = listOf(SeasonInfo(season = 1, episodeCount = epCount)))
-                }
-            return if (aniEp != null && aniEp.seasons.isNotEmpty()) {
-                episodesCache[subjectId] = CacheEntry(aniEp, now)
-                ApiResult.Success(aniEp)
-            } else {
-                ApiResult.Success(EpisodesResponse(subjectId = subjectId, seasons = emptyList()))
-            }
+                ?: cachedDetailSeasons?.let { EpisodesResponse(subjectId = subjectId, seasons = it) }
+                ?: EpisodesResponse(
+                    subjectId = subjectId,
+                    seasons = listOf(SeasonInfo(season = 1, episodeCount = (summary?.episodeCount ?: 12).coerceAtLeast(1)))
+                )
+            val aniEp = enrichFlattenedSeasonsIfNeeded(subjectId, rawAniEp)
+            cacheSeasonsForSubject(subjectId, aniEp.seasons)
+            return ApiResult.Success(aniEp)
         }
 
-        if (subjectId.startsWith("tmdb:tv:")) {
-            val tmdbId = subjectId.removePrefix("tmdb:tv:").toIntOrNull()
-            val tmdbEp = tmdbId?.let { runCatching { ZangetsuTmdbService.fetchTmdbEpisodes(it) }.getOrNull() }
-            return if (tmdbEp != null) {
-                episodesCache[subjectId] = CacheEntry(tmdbEp, now)
-                ApiResult.Success(tmdbEp)
-            } else {
-                ApiResult.Success(EpisodesResponse(subjectId = subjectId, seasons = emptyList()))
-            }
+        if (subjectId.startsWith("tmdb:tv:") || (subjectId.startsWith("tmdb:") && summary?.isSeries == true)) {
+            val tmdbId = subjectId.substringAfterLast(":").toIntOrNull()
+            val rawTmdbEp = tmdbId?.let { runCatching { ZangetsuTmdbService.fetchTmdbEpisodes(it) }.getOrNull() }
+                ?.takeIf { it.seasons.isNotEmpty() }
+                ?: cachedDetailSeasons?.let { EpisodesResponse(subjectId = subjectId, seasons = it) }
+                ?: EpisodesResponse(
+                    subjectId = subjectId,
+                    seasons = listOf(SeasonInfo(season = 1, episodeCount = (summary?.episodeCount ?: 12).coerceAtLeast(1)))
+                )
+            val tmdbEp = enrichFlattenedSeasonsIfNeeded(subjectId, rawTmdbEp)
+            cacheSeasonsForSubject(subjectId, tmdbEp.seasons)
+            return ApiResult.Success(tmdbEp)
         }
 
         return try {
-            val nativeEp = nativeResolver.getEpisodesNative(subjectId)
-                ?: EpisodesResponse(subjectId = subjectId, seasons = emptyList())
-            episodesCache[subjectId] = CacheEntry(nativeEp, now)
+            val rawNativeEp = nativeResolver.getEpisodesNative(subjectId)
+                ?.takeIf { it.seasons.isNotEmpty() }
+                ?: cachedDetailSeasons?.let { EpisodesResponse(subjectId = subjectId, seasons = it) }
+                ?: runCatching { api.getEpisodes(subjectId) }.getOrNull()?.takeIf { it.seasons.isNotEmpty() }
+                ?: if (detailCache[subjectId]?.data?.isSeries == true || summary?.isSeries == true) {
+                    EpisodesResponse(
+                        subjectId = subjectId,
+                        seasons = listOf(SeasonInfo(season = 1, episodeCount = (summary?.episodeCount ?: 12).coerceAtLeast(1)))
+                    )
+                } else {
+                    EpisodesResponse(subjectId = subjectId, seasons = emptyList())
+                }
+            val nativeEp = enrichFlattenedSeasonsIfNeeded(subjectId, rawNativeEp)
+            if (nativeEp.seasons.isNotEmpty()) {
+                cacheSeasonsForSubject(subjectId, nativeEp.seasons)
+            }
             ApiResult.Success(nativeEp)
         } catch (t: Throwable) {
-            mapException(t)
+            val fallbackSeasons = cachedDetailSeasons
+                ?: if (detailCache[subjectId]?.data?.isSeries == true || summary?.isSeries == true) {
+                    listOf(SeasonInfo(season = 1, episodeCount = (summary?.episodeCount ?: 12).coerceAtLeast(1)))
+                } else null
+            if (!fallbackSeasons.isNullOrEmpty()) {
+                val enrichedFallback = enrichFlattenedSeasonsIfNeeded(
+                    subjectId,
+                    EpisodesResponse(subjectId = subjectId, seasons = fallbackSeasons)
+                )
+                cacheSeasonsForSubject(subjectId, enrichedFallback.seasons)
+                ApiResult.Success(enrichedFallback)
+            } else {
+                mapException(t)
+            }
         }
+    }
+
+    fun cacheSeasonsForSubject(subjectId: String, seasons: List<SeasonInfo>) {
+        if (seasons.isEmpty()) return
+        val now = System.currentTimeMillis()
+        episodesCache[subjectId] = CacheEntry(EpisodesResponse(subjectId = subjectId, seasons = seasons), now)
+        detailCache[subjectId]?.let { existing ->
+            detailCache[subjectId] = existing.copy(
+                data = existing.data.copy(seasons = seasons),
+                cachedAtMs = now
+            )
+            existing.data.dubs.orEmpty().forEach { dub ->
+                val dubId = dub.subjectId
+                if (!dubId.isNullOrBlank()) {
+                    episodesCache[dubId] = CacheEntry(
+                        EpisodesResponse(subjectId = dubId, seasons = seasons),
+                        now
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Reconciles a multi-season list against a larger total available episode count (e.g. when TMDB/AniList
+     * lists Season 1 (24 ep) + Season 2 (24 ep) = 48 episodes, while MovieBox has 78 episodes available,
+     * adding Season 3 with 30 episodes).
+     */
+    fun reconcileSeasonsWithTotalEpisodes(
+        seasons: List<SeasonInfo>,
+        totalAvailableEpisodes: Int,
+        isLikelyAnime: Boolean = true
+    ): List<SeasonInfo> {
+        if (seasons.isEmpty()) {
+            return if (totalAvailableEpisodes > 26 && (isLikelyAnime || totalAvailableEpisodes >= 48)) {
+                partitionFlattenedEpisodes(totalAvailableEpisodes)
+            } else if (totalAvailableEpisodes > 0) {
+                listOf(SeasonInfo(season = 1, episodeCount = totalAvailableEpisodes, seasonName = "Season 1"))
+            } else emptyList()
+        }
+        if (seasons.size == 1) {
+            val count = maxOf(seasons.first().episodeCount, totalAvailableEpisodes)
+            if (count > 26 && (isLikelyAnime || count >= 48)) {
+                return partitionFlattenedEpisodes(count)
+            }
+            return listOf(seasons.first().copy(episodeCount = count.coerceAtLeast(1)))
+        }
+        val reconciled = seasons.toMutableList()
+        val metaTotal = reconciled.sumOf { it.episodeCount }
+        if (totalAvailableEpisodes > metaTotal) {
+            var leftover = totalAvailableEpisodes - metaTotal
+            val lastIdx = reconciled.lastIndex
+            val lastSeason = reconciled[lastIdx]
+            if (lastSeason.episodeCount <= 13) {
+                val addToLast = minOf(leftover, 30 - lastSeason.episodeCount).coerceAtLeast(0)
+                if (addToLast > 0) {
+                    reconciled[lastIdx] = lastSeason.copy(episodeCount = lastSeason.episodeCount + addToLast)
+                    leftover -= addToLast
+                }
+            }
+            while (leftover > 0) {
+                val nextSeasonNum = (reconciled.maxOfOrNull { it.season } ?: reconciled.size) + 1
+                val chunk = if (leftover <= 32) leftover else 24
+                reconciled.add(
+                    SeasonInfo(
+                        season = nextSeasonNum,
+                        episodeCount = chunk,
+                        seasonName = "Season $nextSeasonNum"
+                    )
+                )
+                leftover -= chunk
+            }
+        }
+        return reconciled
+    }
+
+    /**
+     * When MovieBox or a single metadata provider flattens a multi-season anime/series into a single
+     * Season 1 (e.g. "The Apothecary Diaries" returned as Season 1 with 78 episodes), look up the true
+     * multi-season breakdown via AniList franchise relations and TMDB TV seasons, and reconcile any
+     * remaining episodes into subsequent seasons.
+     */
+    internal suspend fun enrichFlattenedSeasonsIfNeeded(
+        subjectId: String,
+        rawEp: EpisodesResponse,
+        titleHint: String? = null,
+        genreHint: String? = null,
+        yearHint: String? = null
+    ): EpisodesResponse {
+        val detail = detailCache[subjectId]?.data
+        val summary = summaryCache[subjectId]
+        val isSeries = detail?.isSeries == true || summary?.isSeries == true || rawEp.seasons.isNotEmpty()
+        if (!isSeries) return rawEp
+
+        val title = titleHint?.takeIf { it.isNotBlank() }
+            ?: detail?.title?.takeIf { it.isNotBlank() }
+            ?: summary?.title?.takeIf { it.isNotBlank() }
+        val genre = genreHint?.takeIf { it.isNotBlank() }
+            ?: detail?.genre
+            ?: summary?.genre.orEmpty()
+        val releaseYear = (yearHint ?: detail?.releaseDate ?: summary?.year)?.take(4)
+        val isLikelyAnime = subjectId.startsWith("anilist:") ||
+            genre.contains("Animation", ignoreCase = true) ||
+            genre.contains("Anime", ignoreCase = true)
+
+        val rawTotal = rawEp.seasons.sumOf { it.episodeCount }
+        if (rawEp.seasons.size > 1) {
+            return rawEp.copy(
+                seasons = reconcileSeasonsWithTotalEpisodes(rawEp.seasons, rawTotal, isLikelyAnime)
+            )
+        }
+
+        val aniSeasons = if (!title.isNullOrBlank()) {
+            runCatching { ZangetsuAniListService.searchAnimeSeasonsByTitle(title) }.getOrNull().orEmpty()
+        } else emptyList()
+
+        val tmdbSeasons = if (!title.isNullOrBlank()) {
+            runCatching { ZangetsuTmdbService.searchTvSeasonsByTitle(title, releaseYear) }.getOrNull().orEmpty()
+        } else emptyList()
+
+        val metaSeasons = when {
+            aniSeasons.size > tmdbSeasons.size && aniSeasons.size > 1 -> aniSeasons
+            tmdbSeasons.size > aniSeasons.size && tmdbSeasons.size > 1 -> tmdbSeasons
+            isLikelyAnime && aniSeasons.size > 1 -> aniSeasons
+            tmdbSeasons.size > 1 -> tmdbSeasons
+            aniSeasons.size > 1 -> aniSeasons
+            else -> emptyList()
+        }
+
+        if (metaSeasons.size > 1) {
+            val reconciled = reconcileSeasonsWithTotalEpisodes(metaSeasons, rawTotal, isLikelyAnime)
+            return rawEp.copy(seasons = reconciled)
+        }
+
+        // Fallback when external lookup returns <= 1 season (or is offline) but a single anime/series
+        // season has a large flattened episode count (e.g. 78 episodes for 3 seasons of 24+24+30)
+        if (rawTotal > 26 && (isLikelyAnime || rawTotal >= 48)) {
+            val splitSeasons = partitionFlattenedEpisodes(rawTotal)
+            if (splitSeasons.size > 1) {
+                return rawEp.copy(seasons = splitSeasons)
+            }
+        }
+
+        return rawEp
+    }
+
+    internal fun partitionFlattenedEpisodes(totalEpisodes: Int): List<SeasonInfo> {
+        if (totalEpisodes <= 26) {
+            return listOf(SeasonInfo(season = 1, episodeCount = totalEpisodes.coerceAtLeast(1), seasonName = "Season 1"))
+        }
+        val result = mutableListOf<SeasonInfo>()
+        var remaining = totalEpisodes
+        var seasonNum = 1
+        while (remaining > 0) {
+            val epCount = when {
+                remaining <= 30 -> remaining
+                remaining in 31..38 -> remaining / 2
+                else -> 24
+            }
+            result.add(
+                SeasonInfo(
+                    season = seasonNum,
+                    episodeCount = epCount,
+                    seasonName = "Season $seasonNum"
+                )
+            )
+            remaining -= epCount
+            seasonNum++
+        }
+        return result
     }
 
     private fun MediaSummary.toFallbackDetail(): DetailResponse = DetailResponse(
@@ -458,8 +700,67 @@ class MovieBoxRepository(
         releaseDate = year,
         imdbRating = rating,
         genre = genre,
-        cover = backdropUrl.ifBlank { posterUrl }
+        cover = backdropUrl.ifBlank { posterUrl },
+        seasons = if (isSeries) {
+            listOf(SeasonInfo(season = 1, episodeCount = (episodeCount ?: 12).coerceAtLeast(1)))
+        } else null
     )
+
+    private suspend fun computeAbsoluteEpisodeIfNeeded(subjectId: String, season: Int, episode: Int): Int? {
+        if (season <= 1 || episode <= 0) return null
+        val seasons = findEnrichedSeasonsForSubject(subjectId)
+            ?: (getEpisodes(subjectId) as? ApiResult.Success)?.data?.seasons?.takeIf { it.size > 1 }
+            ?: return null
+        val priorEpisodes = seasons
+            .filter { it.season in 1 until season }
+            .sumOf { it.episodeCount.coerceAtLeast(0) }
+        return if (priorEpisodes > 0) priorEpisodes + episode else null
+    }
+
+    private fun findEnrichedSeasonsForSubject(subjectId: String): List<SeasonInfo>? {
+        episodesCache[subjectId]?.data?.seasons?.takeIf { it.size > 1 }?.let { return it }
+        detailCache[subjectId]?.data?.seasons?.takeIf { it.size > 1 }?.let { return it }
+        detailCache.values.firstOrNull { entry ->
+            entry.data.dubs?.any { it.subjectId == subjectId } == true &&
+                (entry.data.seasons?.size ?: 0) > 1
+        }?.data?.seasons?.let { return it }
+        return null
+    }
+
+    private suspend fun resolveSeasonSpecificSubjectIdIfNeeded(subjectId: String, season: Int): String? {
+        if (season <= 1) return null
+        val seasons = findEnrichedSeasonsForSubject(subjectId)
+        val seasonName = seasons?.firstOrNull { it.season == season }?.seasonName
+        val baseTitle = detailCache[subjectId]?.data?.title?.takeIf { it.isNotBlank() }
+            ?: summaryCache[subjectId]?.title?.takeIf { it.isNotBlank() }
+            ?: detailCache.values.firstOrNull { entry ->
+                entry.data.dubs?.any { it.subjectId == subjectId } == true
+            }?.data?.title?.takeIf { it.isNotBlank() }
+            ?: return null
+        val cleanBase = baseTitle.replace(Regex("""(?i)\s*(?:season\s*\d+|s\d+|\[\s*[^\]]+\s*\])\s*$"""), "").trim()
+        val queries = buildList {
+            if (!seasonName.isNullOrBlank() && !seasonName.equals("Season $season", ignoreCase = true)) {
+                add(seasonName)
+            }
+            add("$cleanBase Season $season")
+            add("$cleanBase S$season")
+        }.distinct()
+
+        for (q in queries) {
+            val hits = runCatching { nativeResolver.searchNative(q, page = 1, perPage = 8) }.getOrNull().orEmpty()
+            val match = hits.firstOrNull { candidate ->
+                candidate.subjectId != subjectId &&
+                    candidate.isSeries &&
+                    (candidate.title.contains("Season $season", ignoreCase = true) ||
+                        candidate.title.contains("S$season", ignoreCase = true) ||
+                        candidate.title.contains("${season}nd Season", ignoreCase = true) ||
+                        candidate.title.contains("${season}rd Season", ignoreCase = true) ||
+                        (!seasonName.isNullOrBlank() && candidate.title.equals(seasonName, ignoreCase = true)))
+            }
+            if (match != null) return match.subjectId
+        }
+        return null
+    }
 
     /**
      * Fetches streams directly via MovieBoxNativeResolver (signed api.inmoviebox.com -> CloudFront
@@ -473,9 +774,41 @@ class MovieBoxRepository(
         detailPath: String? = null
     ): ApiResult<List<StreamSource>> {
         return try {
-            val streams = nativeResolver.resolveStreams(subjectId, season, episode)
+            val absEp = computeAbsoluteEpisodeIfNeeded(subjectId, season, episode)
+            var streams = nativeResolver.resolveStreams(
+                subjectId = subjectId,
+                season = season,
+                episode = episode,
+                absoluteEpisode = absEp
+            )
                 .filter { !it.url.isNullOrBlank() }
                 .distinctBy { it.url }
+
+            if (streams.isEmpty() && season > 1) {
+                if (absEp != null) {
+                    streams = nativeResolver.resolveStreams(
+                        subjectId = subjectId,
+                        season = 1,
+                        episode = absEp,
+                        absoluteEpisode = absEp
+                    )
+                        .filter { !it.url.isNullOrBlank() }
+                        .distinctBy { it.url }
+                }
+                if (streams.isEmpty()) {
+                    val seasonSpecificId = resolveSeasonSpecificSubjectIdIfNeeded(subjectId, season)
+                    if (!seasonSpecificId.isNullOrBlank()) {
+                        streams = nativeResolver.resolveStreams(
+                            subjectId = seasonSpecificId,
+                            season = 1,
+                            episode = episode,
+                            absoluteEpisode = episode
+                        )
+                            .filter { !it.url.isNullOrBlank() }
+                            .distinctBy { it.url }
+                    }
+                }
+            }
             ApiResult.Success(streams)
         } catch (t: Throwable) {
             mapException(t)
@@ -484,9 +817,25 @@ class MovieBoxRepository(
 
     suspend fun getCaptions(subjectId: String, season: Int = 0, episode: Int = 0): ApiResult<List<CaptionTrack>> {
         return try {
-            val caps = nativeResolver.resolveCaptions(subjectId, season, episode)
+            val absEp = computeAbsoluteEpisodeIfNeeded(subjectId, season, episode)
+            var caps = nativeResolver.resolveCaptions(
+                subjectId = subjectId,
+                season = season,
+                episode = episode,
+                absoluteEpisode = absEp
+            )
                 .filter { !it.url.isNullOrBlank() }
                 .distinctBy { it.url }
+            if (caps.isEmpty() && season > 1 && absEp != null) {
+                caps = nativeResolver.resolveCaptions(
+                    subjectId = subjectId,
+                    season = 1,
+                    episode = absEp,
+                    absoluteEpisode = absEp
+                )
+                    .filter { !it.url.isNullOrBlank() }
+                    .distinctBy { it.url }
+            }
             ApiResult.Success(caps)
         } catch (t: Throwable) {
             mapException(t)

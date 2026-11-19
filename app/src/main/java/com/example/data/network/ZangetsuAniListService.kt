@@ -155,6 +155,34 @@ object ZangetsuAniListService {
         return parseMediaArray(data.optJSONObject("Page")?.optJSONArray("media"))
     }
 
+    private val relationFields = """
+        relations {
+          edges {
+            relationType(version: 2)
+            node {
+              id
+              type
+              format
+              status
+              episodes
+              seasonYear
+              startDate {
+                year
+                month
+                day
+              }
+              nextAiringEpisode {
+                episode
+              }
+              title {
+                english
+                romaji
+              }
+            }
+          }
+        }
+    """.trimIndent()
+
     suspend fun fetchAnimeDetail(anilistId: Int): DetailResponse? {
         val query = """
             query(${"$"}id: Int) {
@@ -162,6 +190,12 @@ object ZangetsuAniListService {
                 $mediaFields
                 countryOfOrigin
                 duration
+                startDate {
+                  year
+                  month
+                  day
+                }
+                $relationFields
               }
             }
         """.trimIndent()
@@ -170,18 +204,20 @@ object ZangetsuAniListService {
         val summary = parseMediaObject(obj) ?: return null
         val durationMin = obj.optInt("duration", 0)
         val isMovie = !summary.isSeries
+        val seasons = if (isMovie) emptyList() else buildFranchiseSeasons(obj, summary.episodeCount)
         return DetailResponse(
             subjectId = summary.subjectId,
             title = summary.title,
             subjectType = if (isMovie) 1 else 2,
-            type = if (isMovie) "Movie" else "Anime",
+            type = if (isMovie) "Movie" else "Series",
             description = summary.description,
             releaseDate = summary.year,
             duration = if (durationMin > 0) (durationMin * 60).toString() else "",
             imdbRating = summary.rating,
             genre = summary.genre,
             country = obj.optString("countryOfOrigin").takeUnless { it == "null" }.orEmpty(),
-            cover = summary.backdropUrl.ifBlank { summary.posterUrl }
+            cover = summary.backdropUrl.ifBlank { summary.posterUrl },
+            seasons = seasons.ifEmpty { null }
         )
     }
 
@@ -191,20 +227,209 @@ object ZangetsuAniListService {
               Media(id: ${"$"}id, type: ANIME) {
                 id
                 format
+                status
                 episodes
+                seasonYear
+                startDate {
+                  year
+                  month
+                  day
+                }
                 nextAiringEpisode {
                   episode
                 }
+                title {
+                  english
+                  romaji
+                }
+                $relationFields
               }
             }
         """.trimIndent()
         val data = postGraphQl(query, JSONObject().put("id", anilistId)) ?: return null
         val obj = data.optJSONObject("Media") ?: return null
-        val epCount = extractEpisodeCount(obj) ?: return EpisodesResponse("anilist:$anilistId", emptyList())
+        val format = obj.optString("format").uppercase(Locale.US)
+        val rawEpCount = extractEpisodeCount(obj)
+        if (format == "MOVIE" && (rawEpCount == null || rawEpCount <= 1)) {
+            return EpisodesResponse("anilist:$anilistId", emptyList())
+        }
+        val seasons = buildFranchiseSeasons(obj, rawEpCount)
         return EpisodesResponse(
             subjectId = "anilist:$anilistId",
-            seasons = listOf(SeasonInfo(season = 1, episodeCount = epCount))
+            seasons = seasons
         )
+    }
+
+    /**
+     * Searches AniList by anime title and builds its multi-season franchise list (Season 1, Season 2, Season 3...)
+     * when an anime is opened via MovieBox (where all episodes are flattened into 1 Season).
+     */
+    suspend fun searchAnimeSeasonsByTitle(title: String): List<SeasonInfo> {
+        val cleanTitle = title
+            .replace(Regex("""(?i)\s*(?:season|part|cour|stage)\s*\d+.*$"""), "")
+            .replace(Regex("""(?i)\s*\d+(?:st|nd|rd|th)\s+season.*$"""), "")
+            .replace(Regex("""(?i)\s*\[.*?\]|\s*\(.*?\)"""), "")
+            .trim()
+        if (cleanTitle.length < 2) return emptyList()
+
+        val query = """
+            query(${"$"}search: String) {
+              Media(search: ${"$"}search, type: ANIME, format_in: [TV, TV_SHORT, ONA], isAdult: false) {
+                id
+                format
+                status
+                episodes
+                seasonYear
+                startDate {
+                  year
+                  month
+                  day
+                }
+                nextAiringEpisode {
+                  episode
+                }
+                title {
+                  english
+                  romaji
+                }
+                $relationFields
+              }
+            }
+        """.trimIndent()
+        val data = postGraphQl(query, JSONObject().put("search", cleanTitle)) ?: return emptyList()
+        val media = data.optJSONObject("Media") ?: return emptyList()
+        return buildFranchiseSeasons(media, extractEpisodeCount(media))
+    }
+
+    private data class AnimeSeasonNode(
+        val id: Int,
+        val title: String,
+        val episodeCount: Int,
+        val sortKey: Long
+    )
+
+    private suspend fun buildFranchiseSeasons(rootMedia: JSONObject, fallbackEpCount: Int?): List<SeasonInfo> {
+        val rootId = rootMedia.optInt("id", -1)
+        if (rootId <= 0) {
+            return listOf(SeasonInfo(season = 1, episodeCount = (fallbackEpCount ?: 12).coerceAtLeast(1)))
+        }
+
+        val visited = linkedMapOf<Int, AnimeSeasonNode>()
+
+        fun addNodeIfTvSeason(nodeObj: JSONObject): Pair<Int, List<Int>>? {
+            val id = nodeObj.optInt("id", -1)
+            if (id <= 0) return null
+            val type = nodeObj.optString("type", "ANIME").uppercase(Locale.US)
+            if (type.isNotBlank() && type != "ANIME") return null
+            val fmt = nodeObj.optString("format").uppercase(Locale.US)
+            // Keep TV, TV_SHORT, ONA or not-yet-aired sequel entries (where format may be TV or blank)
+            if (fmt in listOf("MOVIE", "SPECIAL", "OVA", "MUSIC", "MANGA", "NOVEL", "ONE_SHOT")) {
+                return null
+            }
+
+            val titleObj = nodeObj.optJSONObject("title")
+            val en = titleObj?.optString("english").orEmpty().takeUnless { it == "null" }.orEmpty().trim()
+            val ro = titleObj?.optString("romaji").orEmpty().takeUnless { it == "null" }.orEmpty().trim()
+            val nodeTitle = en.ifBlank { ro }.ifBlank { "Season" }
+
+            val epCount = (extractEpisodeCount(nodeObj) ?: if (id == rootId) fallbackEpCount else null)
+                ?.takeIf { it > 0 } ?: 12
+
+            val startObj = nodeObj.optJSONObject("startDate")
+            val y = startObj?.optInt("year", 0)?.takeIf { it > 0 }
+                ?: nodeObj.optInt("seasonYear", 0).takeIf { it > 0 }
+                ?: 9999
+            val m = startObj?.optInt("month", 0)?.takeIf { it > 0 } ?: 12
+            val d = startObj?.optInt("day", 0)?.takeIf { it > 0 } ?: 31
+            val sortKey = y.toLong() * 10000L + m.toLong() * 100L + d.toLong()
+
+            visited.putIfAbsent(
+                id,
+                AnimeSeasonNode(
+                    id = id,
+                    title = nodeTitle,
+                    episodeCount = epCount,
+                    sortKey = sortKey
+                )
+            )
+
+            val neighborIds = mutableListOf<Int>()
+            val edges = nodeObj.optJSONObject("relations")?.optJSONArray("edges")
+            if (edges != null) {
+                for (i in 0 until edges.length()) {
+                    val edge = edges.optJSONObject(i) ?: continue
+                    val relType = edge.optString("relationType").uppercase(Locale.US)
+                    if (relType == "PREQUEL" || relType == "SEQUEL") {
+                        val target = edge.optJSONObject("node") ?: continue
+                        val targetFmt = target.optString("format").uppercase(Locale.US)
+                        val targetType = target.optString("type", "ANIME").uppercase(Locale.US)
+                        if (targetType == "ANIME" && targetFmt !in listOf("MOVIE", "SPECIAL", "OVA", "MUSIC")) {
+                            addNodeIfTvSeason(target)
+                            val tid = target.optInt("id", -1)
+                            if (tid > 0) neighborIds.add(tid)
+                        }
+                    }
+                }
+            }
+            return id to neighborIds
+        }
+
+        val initial = addNodeIfTvSeason(rootMedia)
+        val queue = ArrayDeque<Int>()
+        initial?.second?.forEach { queue.add(it) }
+        val expanded = mutableSetOf(rootId)
+
+        // Follow up to 4 hops of PREQUEL/SEQUEL edges so Season 1 -> Season 2 -> Season 3 -> Season 4 are all discovered
+        var hops = 0
+        while (queue.isNotEmpty() && hops < 4) {
+            val nextId = queue.removeFirst()
+            if (!expanded.add(nextId)) continue
+            hops++
+            val relQuery = """
+                query(${"$"}id: Int) {
+                  Media(id: ${"$"}id, type: ANIME) {
+                    id
+                    type
+                    format
+                    status
+                    episodes
+                    seasonYear
+                    startDate {
+                      year
+                      month
+                      day
+                    }
+                    nextAiringEpisode {
+                      episode
+                    }
+                    title {
+                      english
+                      romaji
+                    }
+                    $relationFields
+                  }
+                }
+            """.trimIndent()
+            val relData = postGraphQl(relQuery, JSONObject().put("id", nextId))
+            val relMedia = relData?.optJSONObject("Media") ?: continue
+            val parsed = addNodeIfTvSeason(relMedia)
+            parsed?.second?.forEach { cand ->
+                if (cand !in expanded) queue.add(cand)
+            }
+        }
+
+        val sortedNodes = visited.values.sortedWith(compareBy<AnimeSeasonNode> { it.sortKey }.thenBy { it.id })
+        if (sortedNodes.isEmpty()) {
+            return listOf(SeasonInfo(season = 1, episodeCount = (fallbackEpCount ?: 12).coerceAtLeast(1)))
+        }
+        return sortedNodes.mapIndexed { index, node ->
+            SeasonInfo(
+                season = index + 1,
+                episodeCount = node.episodeCount,
+                seasonName = node.title,
+                subjectId = "anilist:${node.id}"
+            )
+        }
     }
 
     private fun extractEpisodeCount(obj: JSONObject): Int? {
