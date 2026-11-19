@@ -77,6 +77,22 @@ android {
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
 // to match the convention used in Web projects.
+val rootEnvExample = rootProject.file(".env.example")
+if (!rootEnvExample.exists()) {
+  rootEnvExample.writeText("# Add your API keys and secrets here via the Secrets panel in AI Studio.\n")
+}
+listOf(rootEnvExample, rootProject.file(".env")).forEach { envFile ->
+  if (envFile.exists()) {
+    // Strip any empty KEY= lines that cause secrets-gradle-plugin to emit `public static final String KEY = ;`
+    val sanitized = envFile.readLines()
+      .filterNot { line -> line.trim().matches(Regex("^[A-Za-z_][A-Za-z0-9_]*=\\s*$")) }
+      .joinToString("\n", postfix = "\n")
+    if (sanitized != envFile.readText()) {
+      envFile.writeText(sanitized)
+    }
+  }
+}
+
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
