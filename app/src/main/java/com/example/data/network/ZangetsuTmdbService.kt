@@ -1,12 +1,16 @@
 package com.example.data.network
 
+import com.example.data.model.CastMember
 import com.example.data.model.DetailResponse
+import com.example.data.model.EpisodeMetadata
 import com.example.data.model.EpisodesResponse
 import com.example.data.model.HomeFeed
 import com.example.data.model.HomeFeedSection
 import com.example.data.model.MediaSummary
 import com.example.data.model.ProviderMediaFilter
 import com.example.data.model.ProviderSortOption
+import com.example.data.model.RelatedMediaItem
+import com.example.data.model.RichMediaExtras
 import com.example.data.model.SeasonInfo
 import com.example.data.model.StreamingServiceItem
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +34,8 @@ object ZangetsuTmdbService {
     private const val FALLBACK_HOST = "api.tmdb.org"
     private const val TMDB_IMG_POSTER = "https://image.tmdb.org/t/p/w500"
     private const val TMDB_IMG_BACKDROP = "https://image.tmdb.org/t/p/w780"
+    private const val TMDB_IMG_STILL = "https://image.tmdb.org/t/p/w300"
+    private const val TMDB_IMG_PROFILE = "https://image.tmdb.org/t/p/w185"
     private const val TMDB_IMG_LOGO = "https://image.tmdb.org/t/p/w154"
     private const val TMDB_V3_KEY = "fab792d6c5936a7332045ca4565c7353"
 
@@ -263,20 +269,24 @@ object ZangetsuTmdbService {
     }
 
     /**
-     * Searches TMDB TV by title (and optional release year) and returns multi-season breakdown
-     * when a series on MovieBox/AniList is flattened into a single season (e.g., 1 Season 78 Eps -> 3 Seasons).
+     * Searches TMDB (TV or Movie) by title and returns the best matching TMDB ID.
      */
-    suspend fun searchTvSeasonsByTitle(title: String, year: String? = null): List<SeasonInfo> {
+    suspend fun findTmdbIdByTitle(
+        title: String,
+        isTv: Boolean,
+        year: String? = null
+    ): Int? {
         val cleanTitle = title
             .replace(Regex("""(?i)\s*(?:season|part|cour|stage)\s*\d+.*$"""), "")
             .replace(Regex("""(?i)\s*\d+(?:st|nd|rd|th)\s+season.*$"""), "")
             .replace(Regex("""(?i)\s*\[.*?\]|\s*\(.*?\)"""), "")
             .trim()
-        if (cleanTitle.length < 2) return emptyList()
+        if (cleanTitle.length < 2) return null
 
-        val searchJson = getJson("/search/tv", mapOf("query" to cleanTitle, "page" to "1")) ?: return emptyList()
-        val results = searchJson.optJSONArray("results") ?: return emptyList()
-        if (results.length() == 0) return emptyList()
+        val endpoint = if (isTv) "/search/tv" else "/search/movie"
+        val searchJson = getJson(endpoint, mapOf("query" to cleanTitle, "page" to "1")) ?: return null
+        val results = searchJson.optJSONArray("results") ?: return null
+        if (results.length() == 0) return null
 
         val targetNorm = cleanTitle.lowercase().replace(Regex("[^a-z0-9]"), "")
         val targetYr = year?.take(4)?.toIntOrNull()
@@ -287,9 +297,12 @@ object ZangetsuTmdbService {
             val obj = results.optJSONObject(i) ?: continue
             val id = obj.optInt("id", -1)
             if (id <= 0) continue
-            val name = obj.optString("name").lowercase().replace(Regex("[^a-z0-9]"), "")
-            val origName = obj.optString("original_name").lowercase().replace(Regex("[^a-z0-9]"), "")
-            val candYr = obj.optString("first_air_date").take(4).toIntOrNull()
+            val name = (if (isTv) obj.optString("name") else obj.optString("title"))
+                .lowercase().replace(Regex("[^a-z0-9]"), "")
+            val origName = (if (isTv) obj.optString("original_name") else obj.optString("original_title"))
+                .lowercase().replace(Regex("[^a-z0-9]"), "")
+            val candYr = (if (isTv) obj.optString("first_air_date") else obj.optString("release_date"))
+                .take(4).toIntOrNull()
 
             var score = 0
             if (name == targetNorm || origName == targetNorm) score += 100
@@ -309,7 +322,170 @@ object ZangetsuTmdbService {
             }
         }
 
-        if (bestId <= 0 || bestScore < 45) return emptyList()
+        return if (bestId > 0 && bestScore >= 45) bestId else null
+    }
+
+    /**
+     * Fetches real episode thumbnails (still_path), titles, ratings, runtime, and air dates for a season.
+     */
+    suspend fun fetchSeasonEpisodeMetadata(
+        tmdbTvId: Int,
+        seasonNumber: Int
+    ): Map<Int, EpisodeMetadata> {
+        if (tmdbTvId <= 0 || seasonNumber <= 0) return emptyMap()
+        val json = getJson("/tv/$tmdbTvId/season/$seasonNumber") ?: return emptyMap()
+        val epsArr = json.optJSONArray("episodes") ?: return emptyMap()
+        val out = linkedMapOf<Int, EpisodeMetadata>()
+        for (i in 0 until epsArr.length()) {
+            val ep = epsArr.optJSONObject(i) ?: continue
+            val epNum = ep.optInt("episode_number", i + 1).takeIf { it > 0 } ?: continue
+            val name = ep.optString("name").takeUnless { it == "null" }.orEmpty().trim()
+            val stillPath = ep.optString("still_path").takeIf { it.isNotBlank() && it != "null" }
+            val voteAvg = ep.optDouble("vote_average", 0.0)
+            val rating = if (voteAvg > 0.1) String.format(java.util.Locale.US, "%.1f", voteAvg) else null
+            val runtime = ep.optInt("runtime", 0).takeIf { it > 0 }
+            val airDate = ep.optString("air_date").takeIf { it.isNotBlank() && it != "null" }
+            val overview = ep.optString("overview").takeIf { it.isNotBlank() && it != "null" }?.trim()
+            out[epNum] = EpisodeMetadata(
+                season = seasonNumber,
+                episode = epNum,
+                title = name,
+                thumbnailUrl = stillPath?.let { "$TMDB_IMG_STILL$it" },
+                rating = rating,
+                runtimeMin = runtime,
+                airDate = airDate,
+                overview = overview
+            )
+        }
+        return out
+    }
+
+    /**
+     * Fetches rich Zangetsu detail extras from TMDB: status, creators/studios, cast, recommendations,
+     * similar titles, and external web URL.
+     */
+    suspend fun fetchTmdbRichExtras(isTv: Boolean, tmdbId: Int): RichMediaExtras? {
+        if (tmdbId <= 0) return null
+        val path = if (isTv) "/tv/$tmdbId" else "/movie/$tmdbId"
+        val json = getJson(path, mapOf("append_to_response" to "credits,recommendations,similar")) ?: return null
+
+        val rawStatus = json.optString("status").takeUnless { it == "null" }.orEmpty().trim()
+        val normalizedStatus = when {
+            rawStatus.equals("Returning Series", ignoreCase = true) -> "Ongoing"
+            rawStatus.equals("In Production", ignoreCase = true) -> "Ongoing"
+            rawStatus.equals("Ended", ignoreCase = true) -> "Finished"
+            rawStatus.isNotBlank() -> rawStatus
+            else -> ""
+        }
+
+        val creators = buildList {
+            if (isTv) {
+                val createdBy = json.optJSONArray("created_by")
+                if (createdBy != null) {
+                    for (i in 0 until createdBy.length()) {
+                        createdBy.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    }
+                }
+            }
+            if (isEmpty()) {
+                val companies = json.optJSONArray("production_companies")
+                if (companies != null) {
+                    for (i in 0 until minOf(companies.length(), 3)) {
+                        companies.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    }
+                }
+            }
+            if (isEmpty() && isTv) {
+                val networks = json.optJSONArray("networks")
+                if (networks != null) {
+                    for (i in 0 until minOf(networks.length(), 2)) {
+                        networks.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    }
+                }
+            }
+        }.distinct().take(4)
+
+        val castArr = json.optJSONObject("credits")?.optJSONArray("cast")
+        val cast = buildList {
+            if (castArr != null) {
+                for (i in 0 until minOf(castArr.length(), 18)) {
+                    val c = castArr.optJSONObject(i) ?: continue
+                    val id = c.optInt("id", i).toString()
+                    val name = c.optString("name").trim()
+                    if (name.isBlank()) continue
+                    val role = c.optString("character").takeUnless { it == "null" }.orEmpty().trim()
+                    val profile = c.optString("profile_path").takeIf { it.isNotBlank() && it != "null" }
+                        ?.let { "$TMDB_IMG_PROFILE$it" }.orEmpty()
+                    add(CastMember(id = "tmdb_$id", name = name, role = role, imageUrl = profile))
+                }
+            }
+        }
+
+        val relations = buildList {
+            val recItems = parseTmdbItems(
+                json.optJSONObject("recommendations")?.optJSONArray("results"),
+                forcedTv = isTv
+            )
+            recItems.take(8).forEach { m ->
+                add(
+                    RelatedMediaItem(
+                        subjectId = m.subjectId,
+                        title = m.title,
+                        posterUrl = m.posterUrl.ifBlank { m.backdropUrl },
+                        relationLabel = "Recommended",
+                        format = if (m.isSeries) "TV" else "Movie",
+                        year = m.year,
+                        rating = m.rating,
+                        isSeries = m.isSeries
+                    )
+                )
+            }
+            val simItems = parseTmdbItems(
+                json.optJSONObject("similar")?.optJSONArray("results"),
+                forcedTv = isTv
+            )
+            simItems.take(8).forEach { m ->
+                if (none { it.subjectId == m.subjectId }) {
+                    add(
+                        RelatedMediaItem(
+                            subjectId = m.subjectId,
+                            title = m.title,
+                            posterUrl = m.posterUrl.ifBlank { m.backdropUrl },
+                            relationLabel = "Similar",
+                            format = if (m.isSeries) "TV" else "Movie",
+                            year = m.year,
+                            rating = m.rating,
+                            isSeries = m.isSeries
+                        )
+                    )
+                }
+            }
+        }
+
+        val backdrop = json.optString("backdrop_path").takeIf { it.isNotBlank() && it != "null" }
+            ?.let { "$TMDB_IMG_BACKDROP$it" }
+        val nativeTitle = (if (isTv) json.optString("original_name") else json.optString("original_title"))
+            .takeUnless { it == "null" }.orEmpty().trim()
+
+        return RichMediaExtras(
+            status = normalizedStatus,
+            creators = creators,
+            cast = cast,
+            relations = relations,
+            externalWebUrl = "https://www.themoviedb.org/${if (isTv) "tv" else "movie"}/$tmdbId",
+            formatLabel = if (isTv) "TV Series" else "Movie",
+            nativeTitle = nativeTitle,
+            tmdbId = tmdbId,
+            bannerUrl = backdrop
+        )
+    }
+
+    /**
+     * Searches TMDB TV by title (and optional release year) and returns multi-season breakdown
+     * when a series on MovieBox/AniList is flattened into a single season (e.g., 1 Season 78 Eps -> 3 Seasons).
+     */
+    suspend fun searchTvSeasonsByTitle(title: String, year: String? = null): List<SeasonInfo> {
+        val bestId = findTmdbIdByTitle(title = title, isTv = true, year = year) ?: return emptyList()
         val tvJson = getJson("/tv/$bestId") ?: return emptyList()
         return extractTmdbSeasons(tvJson)
     }

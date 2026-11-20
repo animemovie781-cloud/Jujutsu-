@@ -62,3 +62,59 @@ data class GenreSheetState(
     val items: List<MediaSummary> = emptyList(),
     val errorMessage: String? = null
 )
+
+enum class DetailTab(val label: String) {
+    EPISODES("Episodes"),
+    CAST("Cast"),
+    RELATIONS("Relations"),
+    DETAILS("Details")
+}
+
+data class EpisodeMetadata(
+    val season: Int,
+    val episode: Int,
+    val title: String = "",
+    val thumbnailUrl: String? = null,
+    val rating: String? = null,
+    val runtimeMin: Int? = null,
+    val airDate: String? = null,
+    val overview: String? = null
+)
+
+data class CastMember(
+    val id: String,
+    val name: String,
+    val role: String = "",
+    val imageUrl: String = "",
+    val voiceActorName: String? = null,
+    val voiceActorImageUrl: String? = null
+)
+
+data class RelatedMediaItem(
+    val subjectId: String,
+    val title: String,
+    val posterUrl: String,
+    val relationLabel: String,
+    val format: String = "",
+    val year: String = "",
+    val rating: String = "",
+    val isSeries: Boolean = true
+)
+
+data class RichMediaExtras(
+    val status: String = "",
+    val creators: List<String> = emptyList(),
+    val cast: List<CastMember> = emptyList(),
+    val relations: List<RelatedMediaItem> = emptyList(),
+    val externalWebUrl: String = "",
+    val formatLabel: String = "",
+    val nativeTitle: String = "",
+    val romajiTitle: String = "",
+    val seasonAirLabel: String = "",
+    val sourceMaterial: String = "",
+    val popularity: Int = 0,
+    val tmdbId: Int? = null,
+    val anilistId: Int? = null,
+    val bannerUrl: String? = null,
+    val streamingEpisodeThumbnails: Map<Int, EpisodeMetadata> = emptyMap()
+)

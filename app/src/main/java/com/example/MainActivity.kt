@@ -295,6 +295,7 @@ fun CineStreamRoot(
                             viewModel = viewModel,
                             onBack = { navController.popBackStack() },
                             onPlay = { id, se, ep -> navController.navigate(Routes.player(id, se, ep)) },
+                            onOpenRelated = { relId -> navController.navigate(Routes.detail(relId)) },
                             onSearchAlternative = { query ->
                                 viewModel.onSearchQueryChanged(query)
                                 viewModel.submitSearch(query)

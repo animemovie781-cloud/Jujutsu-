@@ -1,11 +1,15 @@
 package com.example.data.network
 
 import com.example.data.model.AiringScheduleItem
+import com.example.data.model.CastMember
 import com.example.data.model.DetailResponse
+import com.example.data.model.EpisodeMetadata
 import com.example.data.model.EpisodesResponse
 import com.example.data.model.HomeFeed
 import com.example.data.model.HomeFeedSection
 import com.example.data.model.MediaSummary
+import com.example.data.model.RelatedMediaItem
+import com.example.data.model.RichMediaExtras
 import com.example.data.model.SeasonInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -299,6 +303,314 @@ object ZangetsuAniListService {
         val data = postGraphQl(query, JSONObject().put("search", cleanTitle)) ?: return emptyList()
         val media = data.optJSONObject("Media") ?: return emptyList()
         return buildFranchiseSeasons(media, extractEpisodeCount(media))
+    }
+
+    /**
+     * Fetches rich Zangetsu anime details from AniList GraphQL:
+     * status (Ongoing/Finished), main studios (Creators: MAPPA), characters + Japanese VAs (Starring/Cast),
+     * related anime (Prequel/Sequel/Side Story/Recommendations), siteUrl, and streamingEpisode thumbnails.
+     */
+    suspend fun fetchAniListRichExtras(
+        anilistId: Int? = null,
+        titleQuery: String? = null
+    ): RichMediaExtras? {
+        val cleanTitle = titleQuery
+            ?.replace(Regex("""(?i)\s*(?:season|part|cour|stage)\s*\d+.*$"""), "")
+            ?.replace(Regex("""(?i)\s*\d+(?:st|nd|rd|th)\s+season.*$"""), "")
+            ?.replace(Regex("""(?i)\s*\[.*?\]|\s*\(.*?\)"""), "")
+            ?.trim()
+        if (anilistId == null && (cleanTitle.isNullOrBlank() || cleanTitle.length < 2)) return null
+
+        val richFields = """
+            id
+            siteUrl
+            format
+            status
+            season
+            seasonYear
+            source
+            popularity
+            bannerImage
+            title {
+              english
+              romaji
+              native
+            }
+            studios(isMain: true) {
+              nodes {
+                name
+              }
+            }
+            characters(sort: [ROLE, RELEVANCE, ID], perPage: 16) {
+              edges {
+                role
+                node {
+                  id
+                  name {
+                    full
+                  }
+                  image {
+                    large
+                    medium
+                  }
+                }
+                voiceActors(language: JAPANESE, sort: [RELEVANCE, ID]) {
+                  name {
+                    full
+                  }
+                  image {
+                    medium
+                  }
+                }
+              }
+            }
+            relations {
+              edges {
+                relationType(version: 2)
+                node {
+                  id
+                  type
+                  format
+                  seasonYear
+                  averageScore
+                  coverImage {
+                    large
+                  }
+                  title {
+                    english
+                    romaji
+                  }
+                }
+              }
+            }
+            recommendations(sort: RATING_DESC, perPage: 8) {
+              nodes {
+                mediaRecommendation {
+                  id
+                  type
+                  format
+                  seasonYear
+                  averageScore
+                  coverImage {
+                    large
+                  }
+                  title {
+                    english
+                    romaji
+                  }
+                }
+              }
+            }
+            streamingEpisodes {
+              title
+              thumbnail
+            }
+        """.trimIndent()
+
+        val (query, vars) = if (anilistId != null && anilistId > 0) {
+            """
+                query(${"$"}id: Int) {
+                  Media(id: ${"$"}id, type: ANIME) {
+                    $richFields
+                  }
+                }
+            """.trimIndent() to JSONObject().put("id", anilistId)
+        } else {
+            """
+                query(${"$"}search: String) {
+                  Media(search: ${"$"}search, type: ANIME, isAdult: false) {
+                    $richFields
+                  }
+                }
+            """.trimIndent() to JSONObject().put("search", cleanTitle)
+        }
+
+        val data = postGraphQl(query, vars) ?: return null
+        val obj = data.optJSONObject("Media") ?: return null
+        val resolvedId = obj.optInt("id", -1).takeIf { it > 0 } ?: return null
+
+        val rawStatus = obj.optString("status").uppercase(Locale.US)
+        val statusLabel = when (rawStatus) {
+            "RELEASING" -> "Ongoing"
+            "FINISHED" -> "Finished"
+            "NOT_YET_RELEASED" -> "Upcoming"
+            "HIATUS" -> "Hiatus"
+            "CANCELLED" -> "Cancelled"
+            else -> ""
+        }
+
+        val studios = buildList {
+            val nodes = obj.optJSONObject("studios")?.optJSONArray("nodes")
+            if (nodes != null) {
+                for (i in 0 until nodes.length()) {
+                    nodes.optJSONObject(i)?.optString("name")?.takeIf { it.isNotBlank() && it != "null" }?.let { add(it) }
+                }
+            }
+        }.distinct()
+
+        val cast = buildList {
+            val edges = obj.optJSONObject("characters")?.optJSONArray("edges")
+            if (edges != null) {
+                for (i in 0 until edges.length()) {
+                    val edge = edges.optJSONObject(i) ?: continue
+                    val node = edge.optJSONObject("node") ?: continue
+                    val charId = node.optInt("id", i).toString()
+                    val charName = node.optJSONObject("name")?.optString("full")?.trim().orEmpty()
+                    if (charName.isBlank()) continue
+                    val imgObj = node.optJSONObject("image")
+                    val charImg = imgObj?.optString("large")?.takeIf { it.isNotBlank() && it != "null" }
+                        ?: imgObj?.optString("medium")?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+                    val rawRole = edge.optString("role").uppercase(Locale.US)
+                    val roleLabel = when (rawRole) {
+                        "MAIN" -> "Main"
+                        "SUPPORTING" -> "Supporting"
+                        "BACKGROUND" -> "Background"
+                        else -> rawRole.lowercase(Locale.US).replaceFirstChar { it.uppercase() }
+                    }
+                    val vaArr = edge.optJSONArray("voiceActors")
+                    val firstVa = vaArr?.optJSONObject(0)
+                    val vaName = firstVa?.optJSONObject("name")?.optString("full")
+                        ?.takeIf { it.isNotBlank() && it != "null" }
+                    val vaImg = firstVa?.optJSONObject("image")?.optString("medium")
+                        ?.takeIf { it.isNotBlank() && it != "null" }
+
+                    add(
+                        CastMember(
+                            id = "ani_$charId",
+                            name = charName,
+                            role = roleLabel,
+                            imageUrl = charImg,
+                            voiceActorName = vaName,
+                            voiceActorImageUrl = vaImg
+                        )
+                    )
+                }
+            }
+        }
+
+        val relations = buildList {
+            val relEdges = obj.optJSONObject("relations")?.optJSONArray("edges")
+            if (relEdges != null) {
+                for (i in 0 until relEdges.length()) {
+                    val edge = relEdges.optJSONObject(i) ?: continue
+                    val node = edge.optJSONObject("node") ?: continue
+                    if (!node.optString("type").equals("ANIME", ignoreCase = true)) continue
+                    val relId = node.optInt("id", -1).takeIf { it > 0 } ?: continue
+                    val tObj = node.optJSONObject("title")
+                    val relTitle = tObj?.optString("english")?.takeUnless { it.isBlank() || it == "null" }
+                        ?: tObj?.optString("romaji")?.takeUnless { it.isBlank() || it == "null" }
+                        ?: continue
+                    val relType = edge.optString("relationType")
+                        .replace("_", " ")
+                        .lowercase(Locale.US)
+                        .split(" ")
+                        .joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+                    val fmt = node.optString("format").replace("_", " ")
+                    val yr = node.optInt("seasonYear", 0).takeIf { it > 0 }?.toString().orEmpty()
+                    val score = node.optInt("averageScore", 0)
+                    val rating = if (score > 0) String.format(Locale.US, "%.1f", score / 10.0) else ""
+                    val poster = node.optJSONObject("coverImage")?.optString("large")
+                        ?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+                    add(
+                        RelatedMediaItem(
+                            subjectId = "anilist:$relId",
+                            title = relTitle,
+                            posterUrl = poster,
+                            relationLabel = relType.ifBlank { "Related" },
+                            format = fmt,
+                            year = yr,
+                            rating = rating,
+                            isSeries = !fmt.equals("MOVIE", ignoreCase = true)
+                        )
+                    )
+                }
+            }
+            val recNodes = obj.optJSONObject("recommendations")?.optJSONArray("nodes")
+            if (recNodes != null) {
+                for (i in 0 until recNodes.length()) {
+                    val node = recNodes.optJSONObject(i)?.optJSONObject("mediaRecommendation") ?: continue
+                    val recId = node.optInt("id", -1).takeIf { it > 0 } ?: continue
+                    val sid = "anilist:$recId"
+                    if (any { it.subjectId == sid }) continue
+                    val tObj = node.optJSONObject("title")
+                    val recTitle = tObj?.optString("english")?.takeUnless { it.isBlank() || it == "null" }
+                        ?: tObj?.optString("romaji")?.takeUnless { it.isBlank() || it == "null" }
+                        ?: continue
+                    val fmt = node.optString("format").replace("_", " ")
+                    val yr = node.optInt("seasonYear", 0).takeIf { it > 0 }?.toString().orEmpty()
+                    val score = node.optInt("averageScore", 0)
+                    val rating = if (score > 0) String.format(Locale.US, "%.1f", score / 10.0) else ""
+                    val poster = node.optJSONObject("coverImage")?.optString("large")
+                        ?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+                    add(
+                        RelatedMediaItem(
+                            subjectId = sid,
+                            title = recTitle,
+                            posterUrl = poster,
+                            relationLabel = "Recommended",
+                            format = fmt,
+                            year = yr,
+                            rating = rating,
+                            isSeries = !fmt.equals("MOVIE", ignoreCase = true)
+                        )
+                    )
+                }
+            }
+        }
+
+        val streamingEpMap = linkedMapOf<Int, EpisodeMetadata>()
+        val streamEps = obj.optJSONArray("streamingEpisodes")
+        if (streamEps != null) {
+            val epRegex = Regex("""(?i)Episode\s+(\d+)\s*[-–:]?\s*(.*)""")
+            for (i in 0 until streamEps.length()) {
+                val seObj = streamEps.optJSONObject(i) ?: continue
+                val rawTitle = seObj.optString("title").takeUnless { it == "null" }.orEmpty().trim()
+                val thumb = seObj.optString("thumbnail").takeIf { it.isNotBlank() && it != "null" }
+                val match = epRegex.find(rawTitle)
+                val epNum = match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: (i + 1)
+                val cleanEpTitle = match?.groupValues?.getOrNull(2)?.trim()?.ifBlank { rawTitle } ?: rawTitle
+                streamingEpMap[epNum] = EpisodeMetadata(
+                    season = 1,
+                    episode = epNum,
+                    title = cleanEpTitle,
+                    thumbnailUrl = thumb
+                )
+            }
+        }
+
+        val titleObj = obj.optJSONObject("title")
+        val seasonStr = obj.optString("season").takeUnless { it.isBlank() || it == "null" }
+            ?.lowercase(Locale.US)?.replaceFirstChar { it.uppercase() }.orEmpty()
+        val yearInt = obj.optInt("seasonYear", 0)
+        val seasonAirLabel = listOfNotNull(
+            seasonStr.takeIf { it.isNotBlank() },
+            yearInt.takeIf { it > 0 }?.toString()
+        ).joinToString(" ")
+
+        val sourceLabel = obj.optString("source").takeUnless { it.isBlank() || it == "null" }
+            ?.replace("_", " ")
+            ?.lowercase(Locale.US)
+            ?.split(" ")
+            ?.joinToString(" ") { w -> w.replaceFirstChar { it.uppercase() } }
+            .orEmpty()
+
+        return RichMediaExtras(
+            status = statusLabel,
+            creators = studios,
+            cast = cast,
+            relations = relations,
+            externalWebUrl = obj.optString("siteUrl").takeIf { it.isNotBlank() && it != "null" }
+                ?: "https://anilist.co/anime/$resolvedId",
+            formatLabel = obj.optString("format").takeUnless { it == "null" }?.replace("_", " ").orEmpty(),
+            nativeTitle = titleObj?.optString("native")?.takeUnless { it == "null" }.orEmpty(),
+            romajiTitle = titleObj?.optString("romaji")?.takeUnless { it == "null" }.orEmpty(),
+            seasonAirLabel = seasonAirLabel,
+            sourceMaterial = sourceLabel,
+            popularity = obj.optInt("popularity", 0),
+            anilistId = resolvedId,
+            bannerUrl = obj.optString("bannerImage").takeIf { it.isNotBlank() && it != "null" },
+            streamingEpisodeThumbnails = streamingEpMap
+        )
     }
 
     private data class AnimeSeasonNode(

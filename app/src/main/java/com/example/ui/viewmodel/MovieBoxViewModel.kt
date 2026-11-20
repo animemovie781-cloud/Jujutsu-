@@ -16,6 +16,7 @@ import com.example.data.model.CatalogSourceMode
 import com.example.data.model.DetailResponse
 import com.example.data.model.DiagnosticsResponse
 import com.example.data.model.DubOption
+import com.example.data.model.EpisodeMetadata
 import com.example.data.model.EpisodesResponse
 import com.example.data.model.GenreSheetState
 import com.example.data.model.HealthResponse
@@ -25,6 +26,7 @@ import com.example.data.model.NormalizedStreamSource
 import com.example.data.model.ProviderCatalogState
 import com.example.data.model.ProviderMediaFilter
 import com.example.data.model.ProviderSortOption
+import com.example.data.model.RichMediaExtras
 import com.example.data.model.ScheduleSheetState
 import com.example.data.model.StreamSource
 import com.example.data.model.StreamingServiceItem
@@ -83,7 +85,11 @@ data class DetailUiState(
     val episodesState: ApiResult<EpisodesResponse>? = null,
     val selectedSeason: Int = 1,
     val selectedDubSubjectId: String? = null,
-    val resumeHistory: WatchHistoryEntity? = null
+    val resumeHistory: WatchHistoryEntity? = null,
+    val richExtras: RichMediaExtras = RichMediaExtras(),
+    val isLoadingRichExtras: Boolean = false,
+    val episodeMetadataBySeason: Map<Int, Map<Int, EpisodeMetadata>> = emptyMap(),
+    val isNotified: Boolean = false
 )
 
 data class PlayerUiState(
@@ -667,17 +673,28 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
     }
 
     // ---------- Details & Episodes ----------
+    private val notifyPrefs by lazy {
+        getApplication<Application>().getSharedPreferences("cinestream_notify_prefs", android.content.Context.MODE_PRIVATE)
+    }
+    private var richExtrasJob: Job? = null
+    private var seasonMetaJob: Job? = null
+
     fun loadDetail(subjectId: String, forceRefresh: Boolean = false) {
         detailJob?.cancel()
+        richExtrasJob?.cancel()
+        seasonMetaJob?.cancel()
         detailJob = viewModelScope.launch {
             val isExternal = subjectId.startsWith("anilist:") || subjectId.startsWith("tmdb:")
+            val savedNotify = notifyPrefs.getBoolean("notify_$subjectId", false)
             _detailState.value = DetailUiState(
                 subjectId = subjectId,
                 playableSubjectId = if (isExternal) null else subjectId,
                 isResolvingStreamSource = isExternal,
                 streamMatchNotFound = false,
                 detailState = ApiResult.Loading,
-                episodesState = null
+                episodesState = null,
+                isLoadingRichExtras = true,
+                isNotified = savedNotify
             )
 
             val detailRes = repository.getDetail(subjectId, forceRefresh)
@@ -685,7 +702,7 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
 
             if (detailRes !is ApiResult.Success) {
                 _detailState.update {
-                    it.copy(detailState = detailRes, isResolvingStreamSource = false)
+                    it.copy(detailState = detailRes, isResolvingStreamSource = false, isLoadingRichExtras = false)
                 }
                 return@launch
             }
@@ -715,6 +732,26 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
                     episodesState = initialEpisodesState,
                     selectedSeason = initialSeasonNum
                 )
+            }
+
+            // Fetch rich Zangetsu extras (Cast, Creators, Relations, Status, Episode Thumbnails/Titles) in parallel
+            richExtrasJob = viewModelScope.launch {
+                val extras = repository.getRichMediaExtras(subjectId, effectiveDetail, forceRefresh)
+                if (_detailState.value.subjectId != subjectId) return@launch
+                _detailState.update {
+                    it.copy(richExtras = extras, isLoadingRichExtras = false)
+                }
+                if (effectiveDetail.isSeries) {
+                    val activeSe = _detailState.value.selectedSeason.coerceAtLeast(1)
+                    loadSeasonEpisodeMetadata(
+                        subjectId = subjectId,
+                        title = effectiveDetail.title.orEmpty(),
+                        season = activeSe,
+                        tmdbId = extras.tmdbId,
+                        year = effectiveDetail.releaseDate?.take(4),
+                        forceRefresh = forceRefresh
+                    )
+                }
             }
 
             // Fetch or enrich metadata seasons & episodes immediately if not already multi-season
@@ -867,6 +904,17 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
                             selectedSeason = targetSeason
                         )
                     }
+                    val curState = _detailState.value
+                    if (!curState.isLoadingRichExtras && curState.episodeMetadataBySeason[targetSeason].isNullOrEmpty()) {
+                        loadSeasonEpisodeMetadata(
+                            subjectId = subjectId,
+                            title = effectiveDetail.title.orEmpty(),
+                            season = targetSeason,
+                            tmdbId = curState.richExtras.tmdbId,
+                            year = effectiveDetail.releaseDate?.take(4),
+                            forceRefresh = forceRefresh
+                        )
+                    }
                 } else if (_detailState.value.episodesState !is ApiResult.Success) {
                     val fallbackEp = repository.getEpisodes(subjectId, forceRefresh)
                     val firstFallback = (fallbackEp as? ApiResult.Success)?.data?.seasons?.firstOrNull()?.season ?: 1
@@ -880,6 +928,50 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
 
     fun selectSeason(season: Int) {
         _detailState.update { it.copy(selectedSeason = season) }
+        val state = _detailState.value
+        val detail = (state.detailState as? ApiResult.Success)?.data ?: return
+        if (state.episodeMetadataBySeason[season].isNullOrEmpty()) {
+            loadSeasonEpisodeMetadata(
+                subjectId = state.subjectId,
+                title = detail.title.orEmpty(),
+                season = season,
+                tmdbId = state.richExtras.tmdbId,
+                year = detail.releaseDate?.take(4)
+            )
+        }
+    }
+
+    private fun loadSeasonEpisodeMetadata(
+        subjectId: String,
+        title: String,
+        season: Int,
+        tmdbId: Int?,
+        year: String? = null,
+        forceRefresh: Boolean = false
+    ) {
+        seasonMetaJob?.cancel()
+        seasonMetaJob = viewModelScope.launch {
+            val meta = repository.getSeasonEpisodesMetadata(
+                subjectId = subjectId,
+                title = title,
+                season = season,
+                tmdbId = tmdbId,
+                year = year,
+                forceRefresh = forceRefresh
+            )
+            if (_detailState.value.subjectId != subjectId || meta.isEmpty()) return@launch
+            _detailState.update { current ->
+                current.copy(
+                    episodeMetadataBySeason = current.episodeMetadataBySeason + (season to meta)
+                )
+            }
+        }
+    }
+
+    fun toggleNotifyForDetail(subjectId: String) {
+        val next = !_detailState.value.isNotified
+        notifyPrefs.edit().putBoolean("notify_$subjectId", next).apply()
+        _detailState.update { it.copy(isNotified = next) }
     }
 
     fun selectDubOption(dubSubjectId: String) {

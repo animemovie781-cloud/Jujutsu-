@@ -1,58 +1,63 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Bookmark
-import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Star
-import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.MovieFilter
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,30 +70,38 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.data.local.DownloadItemEntity
+import com.example.data.local.DownloadStatus
 import com.example.data.local.WatchHistoryEntity
 import com.example.data.model.DetailResponse
+import com.example.data.model.DetailTab
+import com.example.data.model.EpisodeMetadata
+import com.example.data.model.EpisodesResponse
 import com.example.data.model.MediaSummary
+import com.example.data.model.RichMediaExtras
 import com.example.data.model.SeasonInfo
 import com.example.data.repository.ApiResult
 import com.example.ui.components.EmptyStatePanel
 import com.example.ui.components.ErrorStatePanel
-import com.example.ui.components.formatTimeMs
-import com.example.data.local.DownloadItemEntity
-import com.example.data.local.DownloadStatus
 import com.example.ui.theme.CinemaEmerald
-import com.example.ui.theme.CinemaGold
 import com.example.ui.theme.CinemaRed
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianCardBorder
 import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.MovieBoxViewModel
@@ -99,6 +112,7 @@ fun DetailScreen(
     viewModel: MovieBoxViewModel,
     onBack: () -> Unit,
     onPlay: (subjectId: String, season: Int, episode: Int) -> Unit,
+    onOpenRelated: (subjectId: String) -> Unit = {},
     onSearchAlternative: (String) -> Unit = {},
     onOpenDownloads: () -> Unit = {}
 ) {
@@ -108,6 +122,7 @@ fun DetailScreen(
         viewModel.loadDetail(subjectId)
     }
 
+    val context = LocalContext.current
     val uiState by viewModel.detailState.collectAsStateWithLifecycle()
     val effectivePlayId = uiState.playableSubjectId ?: subjectId
     val isInWatchlist by viewModel.observeIsInWatchlist(effectivePlayId).collectAsStateWithLifecycle(initialValue = false)
@@ -151,13 +166,17 @@ fun DetailScreen(
                 }
                 DetailContent(
                     detail = detail,
+                    richExtras = uiState.richExtras,
+                    isLoadingRichExtras = uiState.isLoadingRichExtras,
                     isInWatchlist = isInWatchlist,
+                    isNotified = uiState.isNotified,
                     selectedSeason = uiState.selectedSeason,
                     selectedDubId = uiState.selectedDubSubjectId ?: effectivePlayId,
                     playableSubjectId = uiState.playableSubjectId,
                     isResolvingStream = uiState.isResolvingStreamSource,
                     streamMatchNotFound = uiState.streamMatchNotFound,
                     episodesResult = uiState.episodesState,
+                    episodeMetadataBySeason = uiState.episodeMetadataBySeason,
                     resumeHistory = uiState.resumeHistory,
                     episodeHistoryMap = subjectHistory.associateBy { "${it.season}_${it.episode}" },
                     downloadMap = downloadMap,
@@ -170,6 +189,7 @@ fun DetailScreen(
                             onSearchAlternative(detail.title.orEmpty())
                         }
                     },
+                    onOpenRelated = onOpenRelated,
                     onSearchAlternative = { onSearchAlternative(detail.title.orEmpty()) },
                     onRetryEpisodes = { viewModel.loadDetail(subjectId, forceRefresh = true) },
                     onToggleWatchlist = {
@@ -187,6 +207,39 @@ fun DetailScreen(
                             ),
                             isInWatchlist
                         )
+                    },
+                    onToggleNotify = {
+                        val willEnable = !uiState.isNotified
+                        viewModel.toggleNotifyForDetail(subjectId)
+                        Toast.makeText(
+                            context,
+                            if (willEnable) "Release alerts enabled for ${detail.title.orEmpty()}" else "Release alerts disabled",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    onShare = {
+                        val shareText = buildString {
+                            append(detail.title.orEmpty())
+                            if (uiState.richExtras.externalWebUrl.isNotBlank()) {
+                                append("\n")
+                                append(uiState.richExtras.externalWebUrl)
+                            }
+                        }.trim()
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            putExtra(Intent.EXTRA_TEXT, shareText)
+                            type = "text/plain"
+                        }
+                        runCatching {
+                            context.startActivity(Intent.createChooser(sendIntent, "Share ${detail.title.orEmpty()}"))
+                        }
+                    },
+                    onOpenWeb = {
+                        val url = uiState.richExtras.externalWebUrl.ifBlank {
+                            "https://www.google.com/search?q=${Uri.encode(detail.title.orEmpty())}"
+                        }
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }
                     },
                     onSelectDub = { dubId -> viewModel.selectDubOption(dubId) },
                     onSelectSeason = { season -> viewModel.selectSeason(season) },
@@ -227,571 +280,618 @@ fun DetailScreen(
                             )
                             onOpenDownloads()
                         }
-                    },
-                    onOpenDownloads = onOpenDownloads
+                    }
                 )
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DetailContent(
     detail: DetailResponse,
+    richExtras: RichMediaExtras,
+    isLoadingRichExtras: Boolean,
     isInWatchlist: Boolean,
+    isNotified: Boolean,
     selectedSeason: Int,
     selectedDubId: String,
     playableSubjectId: String?,
     isResolvingStream: Boolean,
     streamMatchNotFound: Boolean,
-    episodesResult: ApiResult<com.example.data.model.EpisodesResponse>?,
+    episodesResult: ApiResult<EpisodesResponse>?,
+    episodeMetadataBySeason: Map<Int, Map<Int, EpisodeMetadata>>,
     resumeHistory: WatchHistoryEntity?,
     episodeHistoryMap: Map<String, WatchHistoryEntity>,
     downloadMap: Map<String, DownloadItemEntity>,
     onBack: () -> Unit,
     onPlay: (season: Int, episode: Int) -> Unit,
+    onOpenRelated: (String) -> Unit,
     onSearchAlternative: () -> Unit,
     onRetryEpisodes: () -> Unit,
     onToggleWatchlist: () -> Unit,
+    onToggleNotify: () -> Unit,
+    onShare: () -> Unit,
+    onOpenWeb: () -> Unit,
     onSelectDub: (String) -> Unit,
     onSelectSeason: (Int) -> Unit,
     onDownloadSingle: (season: Int, episode: Int) -> Unit,
-    onDownloadSeason: (season: Int, episodeCount: Int) -> Unit,
-    onOpenDownloads: () -> Unit
+    onDownloadSeason: (season: Int, episodeCount: Int) -> Unit
 ) {
+    val hasSeriesData = detail.isSeries ||
+        !detail.seasons.isNullOrEmpty() ||
+        ((episodesResult as? ApiResult.Success)?.data?.seasons?.isNotEmpty() == true)
+
+    val effectiveSeasons = ((episodesResult as? ApiResult.Success)?.data?.seasons
+        ?.takeIf { it.isNotEmpty() }
+        ?: detail.seasons.orEmpty())
+
+    val tabs = remember(hasSeriesData) {
+        if (hasSeriesData) {
+            listOf(DetailTab.EPISODES, DetailTab.CAST, DetailTab.RELATIONS, DetailTab.DETAILS)
+        } else {
+            listOf(DetailTab.CAST, DetailTab.RELATIONS, DetailTab.DETAILS)
+        }
+    }
+    var activeTab by remember(detail.subjectId, hasSeriesData) {
+        mutableStateOf(if (hasSeriesData) DetailTab.EPISODES else DetailTab.DETAILS)
+    }
+    var synopsisExpanded by remember(detail.subjectId) { mutableStateOf(false) }
+
     val chunkSize = 100
     var selectedChunk by remember(selectedSeason, detail.subjectId) {
         val resumeEp = resumeHistory?.takeIf { it.season == selectedSeason }?.episode ?: 1
         mutableIntStateOf(((resumeEp - 1).coerceAtLeast(0)) / chunkSize)
     }
-    var newestFirst by remember(selectedSeason, detail.subjectId) { mutableStateOf(false) }
+
+    val heroSe = resumeHistory?.season?.takeIf { it > 0 } ?: selectedSeason.coerceAtLeast(1)
+    val heroEp = resumeHistory?.episode?.takeIf { it > 0 } ?: 1
+    val heroDownloadKey = if (hasSeriesData) "${heroSe}_${heroEp}" else "0_0"
+    val heroDownloadItem = downloadMap[heroDownloadKey]
+
+    val heroImageUrl = detail.cover?.takeIf { it.isNotBlank() } ?: richExtras.bannerUrl
+    val dubs = remember(detail.dubs) { detail.dubs.orEmpty().filter { !it.subjectId.isNullOrBlank() } }
+    val stickyHeaderIndex = if (!hasSeriesData && dubs.size > 1) 3 else 2
+
+    val listState = rememberLazyListState()
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val density = LocalDensity.current
+    val statusBarPx = with(density) { statusBarTop.roundToPx() }
+
+    val isHeaderPinned by remember(listState, stickyHeaderIndex, statusBarPx) {
+        derivedStateOf {
+            if (listState.firstVisibleItemIndex >= stickyHeaderIndex) {
+                true
+            } else {
+                val stickyInfo = listState.layoutInfo.visibleItemsInfo
+                    .firstOrNull { it.key == "sticky_detail_controls" }
+                stickyInfo != null && stickyInfo.offset <= statusBarPx
+            }
+        }
+    }
+    val pinnedTopPadding by animateDpAsState(
+        targetValue = if (isHeaderPinned) statusBarTop else 4.dp,
+        animationSpec = tween(durationMillis = 160),
+        label = "sticky_header_top_pad"
+    )
+
+    // Keep the pinned header cleanly at Episode 1 / top of tab when switching season or tab while scrolled down
+    LaunchedEffect(activeTab, selectedSeason, selectedChunk) {
+        if (listState.firstVisibleItemIndex > stickyHeaderIndex) {
+            listState.scrollToItem(stickyHeaderIndex)
+        }
+    }
+
+    val activeSeasonInfo: SeasonInfo? = effectiveSeasons.firstOrNull { it.season == selectedSeason }
+        ?: effectiveSeasons.firstOrNull()
+    val activeEpCount = activeSeasonInfo?.episodeCount?.coerceAtLeast(1) ?: 0
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 36.dp)
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .navigationBarsPadding(),
+        contentPadding = PaddingValues(bottom = 32.dp)
     ) {
-        // Backdrop header
-        item {
+        // 1. Full-Bleed Hero Backdrop with Bottom-Anchored Title & Compact Meta Row
+        item(key = "hero_header") {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(340.dp)
+                    .height(310.dp)
             ) {
                 AsyncImage(
                     model = ImageRequest.Builder(LocalContext.current)
-                        .data(detail.cover)
+                        .data(heroImageUrl)
                         .crossfade(true)
                         .build(),
                     contentDescription = detail.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
+                // Smooth cinematic gradient fading cleanly into ObsidianBg
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(
                             Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Black.copy(alpha = 0.5f),
-                                    Color.Transparent,
-                                    ObsidianBg.copy(alpha = 0.85f),
-                                    ObsidianBg
+                                colorStops = arrayOf(
+                                    0.0f to Color.Black.copy(alpha = 0.45f),
+                                    0.35f to Color.Transparent,
+                                    0.68f to ObsidianBg.copy(alpha = 0.72f),
+                                    0.92f to ObsidianBg.copy(alpha = 0.96f),
+                                    1.0f to ObsidianBg
                                 )
                             )
                         )
                 )
+
+                // Top-left circular back button
                 IconButton(
                     onClick = onBack,
                     modifier = Modifier
                         .statusBarsPadding()
                         .padding(14.dp)
                         .align(Alignment.TopStart)
-                        .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                        .size(42.dp)
+                        .background(Color.Black.copy(alpha = 0.50f), CircleShape)
                         .testTag("detail_back_button")
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
+                // Bottom-anchored Title & single-line Zangetsu Meta Strip
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = detail.title.orEmpty(),
+                        style = MaterialTheme.typography.headlineLarge.copy(
+                            fontSize = 30.sp,
+                            lineHeight = 34.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        ),
+                        color = TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    val metaParts = buildList {
+                        detail.releaseDate?.take(4)?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        if (hasSeriesData && effectiveSeasons.isNotEmpty()) {
+                            val totalEps = effectiveSeasons.sumOf { it.episodeCount }
+                            add(if (effectiveSeasons.size == 1) "1 Season" else "${effectiveSeasons.size} Seasons")
+                            if (totalEps > 0) add("$totalEps Episodes")
+                        } else {
+                            val durMin = (detail.duration?.toIntOrNull() ?: 0) / 60
+                            if (durMin > 0) add("$durMin min")
+                            detail.imdbRating?.takeIf { it.isNotBlank() && it != "0" }?.let { add("★ $it") }
+                        }
+                        if (richExtras.status.isNotBlank()) {
+                            add(richExtras.status)
+                        }
+                    }
+                    if (metaParts.isNotEmpty()) {
+                        Text(
+                            text = metaParts.joinToString("  •  "),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
 
-        // Metadata & Actions
-        item {
-            Column(modifier = Modifier.padding(horizontal = 18.dp)) {
-                Text(
-                    text = detail.title.orEmpty(),
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = TextPrimary
-                )
-                Spacer(modifier = Modifier.height(8.dp))
+        // 2. Stacked Full-Width Play (White) & Download (Dark) Buttons + Genres + Synopsis + Credits + 4 Quick Actions
+        item(key = "actions_and_overview") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+            ) {
+                Spacer(modifier = Modifier.height(10.dp))
 
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(color = CinemaRed, shape = RoundedCornerShape(6.dp)) {
-                        Text(
-                            text = if (detail.isSeries) "SERIES" else "MOVIE",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                    if (!detail.imdbRating.isNullOrBlank() && detail.imdbRating != "0") {
-                        MetaPill(
-                            icon = Icons.Filled.Star,
-                            iconTint = CinemaGold,
-                            text = "${detail.imdbRating} IMDb"
-                        )
-                    }
-                    if (!detail.releaseDate.isNullOrBlank()) {
-                        MetaPill(text = detail.releaseDate.take(4))
-                    }
-                    if (!detail.country.isNullOrBlank()) {
-                        MetaPill(text = detail.country)
-                    }
-                    val durationSec = detail.duration?.toIntOrNull() ?: 0
-                    if (durationSec > 0) {
-                        MetaPill(
-                            icon = Icons.Filled.Schedule,
-                            text = "${durationSec / 60} min"
-                        )
-                    }
-                    val loadedSeasons = (episodesResult as? ApiResult.Success)?.data?.seasons
-                        ?.takeIf { it.isNotEmpty() }
-                        ?: detail.seasons.orEmpty()
-                    if (detail.isSeries && loadedSeasons.isNotEmpty()) {
-                        val totalEps = loadedSeasons.sumOf { it.episodeCount }
-                        val seasonLabel = if (loadedSeasons.size == 1) "1 Season" else "${loadedSeasons.size} Seasons"
-                        MetaPill(
-                            icon = Icons.Filled.Tv,
-                            iconTint = CinemaRed,
-                            text = if (totalEps > 0) "$seasonLabel • $totalEps Eps" else seasonLabel
-                        )
-                    }
+                // Primary White Full-Width Play Button
+                val playLabel = when {
+                    isResolvingStream -> "Finding Stream…"
+                    streamMatchNotFound -> "Search CineStream"
+                    resumeHistory != null && hasSeriesData -> "Resume S${resumeHistory.season} E${resumeHistory.episode}"
+                    hasSeriesData -> "Play S$heroSe E$heroEp"
+                    resumeHistory != null && resumeHistory.positionMs > 5000L -> "Resume Movie"
+                    else -> "Play Movie"
                 }
-
-                if (!detail.genre.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    enabled = !isResolvingStream,
+                    onClick = {
+                        if (playableSubjectId == null) {
+                            onSearchAlternative()
+                        } else if (hasSeriesData) {
+                            onPlay(heroSe, heroEp)
+                        } else {
+                            onPlay(0, 0)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White,
+                        contentColor = Color.Black,
+                        disabledContainerColor = Color.White.copy(alpha = 0.6f),
+                        disabledContentColor = Color.Black
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("detail_play_button")
+                ) {
+                    if (isResolvingStream) {
+                        CircularProgressIndicator(
+                            color = Color.Black,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.PlayArrow,
+                            contentDescription = null,
+                            tint = Color.Black,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = detail.genre.replace(",", " • "),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = CinemaRed.copy(alpha = 0.9f)
+                        text = playLabel,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = Color.Black
                     )
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                // Primary Play / Resume + Watchlist Row
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                // Secondary Dark Full-Width Download Button
+                val downloadLabel = when (heroDownloadItem?.status) {
+                    DownloadStatus.COMPLETED -> if (hasSeriesData) "Downloaded S$heroSe E$heroEp" else "Downloaded"
+                    DownloadStatus.DOWNLOADING -> "Downloading ${(heroDownloadItem.progressFraction * 100).toInt()}%"
+                    DownloadStatus.QUEUED, DownloadStatus.PREPARING -> "Preparing Download…"
+                    DownloadStatus.PAUSED -> "Resume Download"
+                    DownloadStatus.FAILED -> "Retry Download"
+                    else -> if (hasSeriesData) "Download S$heroSe E$heroEp" else "Download Movie"
+                }
+                Button(
+                    enabled = !isResolvingStream && (!playableSubjectId.isNullOrBlank() || heroDownloadItem != null),
+                    onClick = {
+                        if (hasSeriesData) onDownloadSingle(heroSe, heroEp) else onDownloadSingle(0, 0)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ObsidianElevated,
+                        contentColor = Color.White,
+                        disabledContainerColor = ObsidianSurface,
+                        disabledContentColor = TextMuted
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("detail_download_button")
                 ) {
-                    val resumeLabel = when {
-                        isResolvingStream -> "Finding Stream…"
-                        streamMatchNotFound -> "Search CineStream"
-                        resumeHistory != null && detail.isSeries ->
-                            "Resume S${resumeHistory.season} E${resumeHistory.episode}"
-                        resumeHistory != null && resumeHistory.positionMs > 5000L ->
-                            "Resume (${formatTimeMs(resumeHistory.positionMs)})"
-                        detail.isSeries -> "Watch S${selectedSeason.coerceAtLeast(1)} E1"
-                        else -> "Play Movie"
-                    }
-                    Button(
-                        enabled = !isResolvingStream,
-                        onClick = {
-                            if (playableSubjectId == null) {
-                                onSearchAlternative()
-                            } else if (detail.isSeries) {
-                                val se = resumeHistory?.season?.takeIf { it > 0 } ?: selectedSeason.coerceAtLeast(1)
-                                val ep = resumeHistory?.episode?.takeIf { it > 0 } ?: 1
-                                onPlay(se, ep)
-                            } else {
-                                onPlay(0, 0)
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = CinemaRed),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp)
-                            .testTag("detail_play_button")
-                    ) {
-                        if (isResolvingStream) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        } else {
-                            Icon(Icons.Filled.PlayArrow, contentDescription = null)
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(resumeLabel, style = MaterialTheme.typography.labelLarge)
-                    }
-
-                    OutlinedButton(
-                        onClick = onToggleWatchlist,
-                        border = BorderStroke(1.dp, if (isInWatchlist) CinemaRed else ObsidianCardBorder),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = if (isInWatchlist) CinemaRed.copy(alpha = 0.14f) else ObsidianSurface,
-                            contentColor = TextPrimary
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .height(50.dp)
-                            .testTag("detail_watchlist_button")
-                    ) {
-                        Icon(
-                            imageVector = if (isInWatchlist) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                    when (heroDownloadItem?.status) {
+                        DownloadStatus.COMPLETED -> Icon(
+                            imageVector = Icons.Filled.DownloadDone,
                             contentDescription = null,
-                            tint = if (isInWatchlist) CinemaRed else TextPrimary
+                            tint = CinemaEmerald,
+                            modifier = Modifier.size(20.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (isInWatchlist) "Saved" else "Watchlist")
+                        DownloadStatus.DOWNLOADING, DownloadStatus.PREPARING, DownloadStatus.QUEUED -> CircularProgressIndicator(
+                            color = CinemaRed,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        else -> Icon(
+                            imageVector = Icons.Outlined.Download,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
-
-                    if (!detail.isSeries) {
-                        val movieDl = downloadMap["0_0"]
-                        OutlinedButton(
-                            onClick = { onDownloadSingle(0, 0) },
-                            enabled = !playableSubjectId.isNullOrBlank(),
-                            border = BorderStroke(
-                                1.dp,
-                                when (movieDl?.status) {
-                                    DownloadStatus.COMPLETED -> CinemaEmerald
-                                    DownloadStatus.FAILED -> CinemaRed
-                                    else -> ObsidianCardBorder
-                                }
-                            ),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = ObsidianSurface,
-                                contentColor = TextPrimary
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp),
-                            modifier = Modifier
-                                .height(50.dp)
-                                .testTag("detail_download_button")
-                        ) {
-                            DownloadStatusBadge(item = movieDl)
-                        }
-                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = downloadLabel,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = if (heroDownloadItem?.status == DownloadStatus.COMPLETED) CinemaEmerald else Color.White
+                    )
                 }
 
-                // Synopsis
-                if (!detail.description.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(18.dp))
-                    Text("Synopsis", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
-                    Spacer(modifier = Modifier.height(6.dp))
+                // Genre Bullet Line
+                if (!detail.genre.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(14.dp))
                     Text(
-                        text = detail.description,
-                        style = MaterialTheme.typography.bodyLarge,
+                        text = detail.genre.split(",").map { it.trim() }.filter { it.isNotBlank() }.joinToString("  •  "),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
                         color = TextSecondary
                     )
                 }
 
-                // Audio Dub Variants
-                val dubs = detail.dubs.orEmpty().filter { !it.subjectId.isNullOrBlank() }
-                if (dubs.size > 1) {
-                    Spacer(modifier = Modifier.height(20.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.Language, contentDescription = null, tint = CinemaRed, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Audio Dubs", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(dubs, key = { it.subjectId!! }) { dub ->
-                            val dubId = dub.subjectId!!
-                            val selected = dubId == selectedDubId
-                            FilterChip(
-                                selected = selected,
-                                onClick = { onSelectDub(dubId) },
-                                modifier = Modifier.testTag("detail_dub_$dubId"),
-                                label = {
-                                    Text(
-                                        text = dub.displayName,
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = CinemaRed,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = ObsidianSurface,
-                                    labelColor = TextSecondary
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = selected,
-                                    borderColor = ObsidianCardBorder,
-                                    selectedBorderColor = CinemaRed
-                                )
-                            )
-                        }
+                // Expandable Synopsis with Red "Read more"
+                if (!detail.description.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = detail.description,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp
+                        ),
+                        color = Color(0xFFD2D2DC),
+                        maxLines = if (synopsisExpanded) Int.MAX_VALUE else 4,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (detail.description.length > 130) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = if (synopsisExpanded) "Show less" else "Read more",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = CinemaRed,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable { synopsisExpanded = !synopsisExpanded }
+                                .padding(vertical = 2.dp)
+                                .testTag("detail_synopsis_toggle")
+                        )
                     }
                 }
+
+                // Starring & Creators Credits
+                if (richExtras.cast.isNotEmpty() || richExtras.creators.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    if (richExtras.cast.isNotEmpty()) {
+                        val topStarring = richExtras.cast.take(3).joinToString(", ") { it.name }
+                        val hasMoreCast = richExtras.cast.size > 3
+                        Text(
+                            text = buildAnnotatedString {
+                                withStyle(SpanStyle(color = TextMuted)) {
+                                    append("Starring: ")
+                                }
+                                withStyle(SpanStyle(color = TextSecondary)) {
+                                    append(topStarring)
+                                    if (hasMoreCast) append("... ")
+                                }
+                                if (hasMoreCast) {
+                                    withStyle(SpanStyle(color = CinemaRed, fontWeight = FontWeight.SemiBold)) {
+                                        append("more")
+                                    }
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .clickable { activeTab = DetailTab.CAST }
+                                .padding(vertical = 2.dp)
+                        )
+                    }
+                    if (richExtras.creators.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = buildAnnotatedString {
+                                withStyle(SpanStyle(color = TextMuted)) {
+                                    append("Creators: ")
+                                }
+                                withStyle(SpanStyle(color = TextSecondary)) {
+                                    append(richExtras.creators.joinToString(", "))
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // 4-Icon Quick Action Bar (My List, Notify, Share, Web)
+                ZangetsuQuickActionsRow(
+                    isInWatchlist = isInWatchlist,
+                    isNotified = isNotified,
+                    hasWebUrl = true,
+                    onToggleWatchlist = onToggleWatchlist,
+                    onToggleNotify = onToggleNotify,
+                    onShare = onShare,
+                    onOpenWeb = onOpenWeb
+                )
             }
         }
 
-        // Season & Episode Selector (Series)
-        val hasSeriesData = detail.isSeries ||
-            !detail.seasons.isNullOrEmpty() ||
-            ((episodesResult as? ApiResult.Success)?.data?.seasons?.isNotEmpty() == true)
+        // For Movies with multiple dubs, show Audio Dubs right above the tab bar
+        if (!hasSeriesData && dubs.size > 1) {
+            item(key = "movie_audio_dubs") {
+                AudioDubsBlock(
+                    dubs = dubs,
+                    selectedDubId = selectedDubId,
+                    onSelectDub = onSelectDub,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                )
+            }
+        }
 
-        if (hasSeriesData) {
-            val effectiveSeasons = ((episodesResult as? ApiResult.Success)?.data?.seasons
-                ?.takeIf { it.isNotEmpty() }
-                ?: detail.seasons.orEmpty())
+        // 3. Sticky Header: Tab Bar + Audio Dubs + Seasons & Episodes + Season Selector
+        // Pins cleanly below the status bar when scrolled down so only the episode list scrolls underneath
+        stickyHeader(key = "sticky_detail_controls") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ObsidianBg)
+                    .padding(top = pinnedTopPadding)
+            ) {
+                ZangetsuDetailTabBar(
+                    tabs = tabs,
+                    selectedTab = activeTab,
+                    onSelectTab = { activeTab = it }
+                )
 
-            item {
-                Spacer(modifier = Modifier.height(24.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 18.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Filled.Tv,
-                            contentDescription = null,
-                            tint = CinemaRed,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Seasons & Episodes",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = TextPrimary
+                if (activeTab == DetailTab.EPISODES) {
+                    if (dubs.size > 1) {
+                        AudioDubsBlock(
+                            dubs = dubs,
+                            selectedDubId = selectedDubId,
+                            onSelectDub = onSelectDub,
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 2.dp)
                         )
                     }
-                    if (isResolvingStream) {
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(
-                                color = CinemaRed,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(14.dp)
+                            Icon(
+                                imageVector = Icons.Filled.Tv,
+                                contentDescription = null,
+                                tint = CinemaRed,
+                                modifier = Modifier.size(20.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                "Matching stream…",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = TextSecondary
+                                text = "Seasons & Episodes",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = TextPrimary
                             )
                         }
-                    } else if (!playableSubjectId.isNullOrBlank() && effectiveSeasons.isNotEmpty()) {
-                        val activeSe = effectiveSeasons.firstOrNull { it.season == selectedSeason }
-                            ?: effectiveSeasons.first()
-                        if (activeSe.episodeCount > 0) {
-                            TextButton(
-                                onClick = { onDownloadSeason(activeSe.season, activeSe.episodeCount) },
-                                modifier = Modifier.testTag("detail_download_season_button")
+                        if (isResolvingStream) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(
+                                    color = CinemaRed,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Matching…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TextSecondary
+                                )
+                            }
+                        } else if (!playableSubjectId.isNullOrBlank() && activeSeasonInfo != null && activeSeasonInfo.episodeCount > 0) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onDownloadSeason(activeSeasonInfo.season, activeSeasonInfo.episodeCount) }
+                                    .padding(horizontal = 6.dp, vertical = 6.dp)
+                                    .testTag("detail_download_season_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.Outlined.Download,
                                     contentDescription = null,
                                     tint = CinemaRed,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Download All", color = CinemaRed)
+                                Text(
+                                    text = "Download All",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = CinemaRed
+                                )
                             }
                         }
                     }
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-            }
 
-            if (streamMatchNotFound) {
-                item {
-                    Surface(
-                        color = ObsidianSurface,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, ObsidianCardBorder),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 18.dp)
-                            .padding(bottom = 12.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    "Stream link needs manual pick",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = TextPrimary
-                                )
-                                Text(
-                                    "Tap any episode or Search CineStream to browse matching streams.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextSecondary
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            TextButton(
-                                onClick = onSearchAlternative,
-                                modifier = Modifier.testTag("episodes_search_moviebox_button")
-                            ) {
-                                Icon(
-                                    Icons.Filled.Search,
-                                    contentDescription = null,
-                                    tint = CinemaRed,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Search", color = CinemaRed)
-                            }
-                        }
-                    }
-                }
-            }
-
-            when {
-                effectiveSeasons.isNotEmpty() -> {
-                    val activeSeasonInfo: SeasonInfo = effectiveSeasons.firstOrNull { it.season == selectedSeason }
-                        ?: effectiveSeasons.first()
-                    val epCount = activeSeasonInfo.episodeCount.coerceAtLeast(1)
-
-                    // Horizontal Season Selector Chips (Always visible for 1 or more seasons)
-                    item {
+                    if (effectiveSeasons.isNotEmpty() && activeSeasonInfo != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
                         LazyRow(
-                            contentPadding = PaddingValues(horizontal = 18.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.testTag("season_selector_row")
                         ) {
                             items(effectiveSeasons, key = { it.season }) { season ->
                                 val isSel = season.season == activeSeasonInfo.season
-                                FilterChip(
-                                    selected = isSel,
-                                    onClick = { onSelectSeason(season.season) },
-                                    label = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(vertical = 4.dp)
-                                        ) {
-                                            Text(
-                                                text = "Season ${season.season}",
-                                                style = MaterialTheme.typography.labelLarge.copy(
-                                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
-                                                )
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Surface(
-                                                color = if (isSel) Color.Black.copy(alpha = 0.25f) else ObsidianElevated,
-                                                shape = RoundedCornerShape(6.dp)
-                                            ) {
-                                                Text(
-                                                    text = "${season.episodeCount} EP",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = if (isSel) Color.White else TextSecondary,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                )
-                                            }
-                                        }
-                                    },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = CinemaRed,
-                                        selectedLabelColor = Color.White,
-                                        containerColor = ObsidianSurface,
-                                        labelColor = TextPrimary
+                                Surface(
+                                    color = if (isSel) CinemaRed else ObsidianSurface,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSel) CinemaRed else ObsidianCardBorder
                                     ),
-                                    border = FilterChipDefaults.filterChipBorder(
-                                        enabled = true,
-                                        selected = isSel,
-                                        borderColor = ObsidianCardBorder,
-                                        selectedBorderColor = CinemaRed
-                                    ),
-                                    modifier = Modifier.testTag("season_chip_${season.season}")
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(12.dp))
-                    }
-
-                    // Active Season Banner Card showing current Season number, episode count & sort button
-                    item {
-                        Surface(
-                            color = ObsidianSurface,
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, ObsidianCardBorder),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 18.dp)
-                                .testTag("active_season_header")
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp)
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Surface(
-                                        color = CinemaRed.copy(alpha = 0.16f),
-                                        shape = RoundedCornerShape(8.dp)
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onSelectSeason(season.season) }
+                                        .testTag("season_chip_${season.season}")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                     ) {
                                         Text(
-                                            text = "S${activeSeasonInfo.season}",
-                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                            color = CinemaRed,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                            text = "Season ${season.season}",
+                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                fontSize = 13.5.sp,
+                                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium
+                                            ),
+                                            color = if (isSel) Color.White else TextPrimary
                                         )
+                                        Spacer(modifier = Modifier.width(7.dp))
+                                        Surface(
+                                            color = if (isSel) Color.Black.copy(alpha = 0.24f) else ObsidianElevated,
+                                            shape = RoundedCornerShape(5.dp)
+                                        ) {
+                                            Text(
+                                                text = "${season.episodeCount} EP",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                ),
+                                                color = if (isSel) Color.White else TextSecondary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
                                     }
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Column {
-                                        Text(
-                                            text = "Season ${activeSeasonInfo.season}",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = TextPrimary
-                                        )
-                                        Text(
-                                            text = "$epCount ${if (epCount == 1) "Episode" else "Episodes"} available",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = TextSecondary
-                                        )
-                                    }
-                                }
-
-                                TextButton(
-                                    onClick = { newestFirst = !newestFirst },
-                                    modifier = Modifier.testTag("episode_sort_toggle")
-                                ) {
-                                    Icon(
-                                        Icons.Filled.SwapVert,
-                                        contentDescription = if (newestFirst) "Oldest first" else "Newest first",
-                                        tint = if (newestFirst) CinemaRed else TextSecondary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = if (newestFirst) "Newest" else "Ep 1–$epCount",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (newestFirst) CinemaRed else TextSecondary
-                                    )
                                 }
                             }
                         }
-                        Spacer(modifier = Modifier.height(10.dp))
-                    }
 
-                    if (epCount > chunkSize) {
-                        val totalChunks = ((epCount - 1) / chunkSize) + 1
-                        val safeChunk = selectedChunk.coerceIn(0, totalChunks - 1)
-                        item {
+                        // Chunk range selector for long-running anime (>100 eps in a season)
+                        if (activeEpCount > chunkSize) {
+                            val totalChunks = ((activeEpCount - 1) / chunkSize) + 1
+                            val safeChunk = selectedChunk.coerceIn(0, totalChunks - 1)
+                            Spacer(modifier = Modifier.height(6.dp))
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 18.dp),
+                                contentPadding = PaddingValues(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 items(totalChunks) { chunkIdx ->
                                     val start = chunkIdx * chunkSize + 1
-                                    val end = minOf(epCount, (chunkIdx + 1) * chunkSize)
+                                    val end = minOf(activeEpCount, (chunkIdx + 1) * chunkSize)
                                     val isSelectedChunk = chunkIdx == safeChunk
                                     FilterChip(
                                         selected = isSelectedChunk,
@@ -807,239 +907,271 @@ private fun DetailContent(
                                             enabled = true,
                                             selected = isSelectedChunk,
                                             borderColor = ObsidianCardBorder,
-                                            selectedBorderColor = Color.White.copy(alpha = 0.5f)
+                                            selectedBorderColor = Color.White.copy(alpha = 0.45f)
                                         )
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.height(8.dp))
                         }
                     }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
 
-                    val rangeStart = if (epCount > chunkSize) selectedChunk.coerceIn(0, ((epCount - 1) / chunkSize)) * chunkSize + 1 else 1
-                    val rangeEnd = if (epCount > chunkSize) minOf(epCount, rangeStart + chunkSize - 1) else epCount
-                    val visibleEpisodes = if (rangeEnd >= rangeStart) {
-                        val list = (rangeStart..rangeEnd).toList()
-                        if (newestFirst) list.asReversed() else list
-                    } else emptyList()
+                if (isHeaderPinned) {
+                    HorizontalDivider(
+                        color = ObsidianCardBorder.copy(alpha = 0.7f),
+                        thickness = 0.75.dp
+                    )
+                }
+            }
+        }
 
-                    items(visibleEpisodes, key = { "S${activeSeasonInfo.season}_E$it" }) { epNum ->
-                        val epHistory = episodeHistoryMap["${activeSeasonInfo.season}_$epNum"]
-                        val epDownload = downloadMap["${activeSeasonInfo.season}_$epNum"]
-                        val maxRes = activeSeasonInfo.resolutions
-                            ?.filter { it.epNum >= epNum }
-                            ?.maxOfOrNull { it.resolution }
-                        EpisodeRowCard(
-                            season = activeSeasonInfo.season,
-                            episode = epNum,
-                            maxResolution = maxRes,
-                            history = epHistory,
-                            downloadItem = epDownload,
-                            canDownload = !playableSubjectId.isNullOrBlank(),
-                            onClick = { onPlay(activeSeasonInfo.season, epNum) },
-                            onDownloadClick = { onDownloadSingle(activeSeasonInfo.season, epNum) },
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 5.dp)
-                        )
+        // 4. Active Tab Scrollable Content
+        when (activeTab) {
+            DetailTab.EPISODES -> {
+                if (streamMatchNotFound) {
+                    item(key = "stream_match_notice") {
+                        Surface(
+                            color = ObsidianSurface,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, ObsidianCardBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Stream link needs manual pick",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = TextPrimary
+                                    )
+                                    Text(
+                                        text = "Tap Search to browse matching streams.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextSecondary
+                                    )
+                                }
+                                TextButton(
+                                    onClick = onSearchAlternative,
+                                    modifier = Modifier.testTag("episodes_search_moviebox_button")
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Search,
+                                        contentDescription = null,
+                                        tint = CinemaRed,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Search", color = CinemaRed)
+                                }
+                            }
+                        }
                     }
                 }
-                episodesResult is ApiResult.Loading || episodesResult == null -> {
-                    item {
+
+                when {
+                    effectiveSeasons.isNotEmpty() && activeSeasonInfo != null -> {
+                        val epCount = activeEpCount
+                        val seasonMetaMap = episodeMetadataBySeason[activeSeasonInfo.season].orEmpty()
+                        val defaultRuntimeMin = ((detail.duration?.toIntOrNull() ?: 0) / 60).takeIf { it > 0 }
+
+                        val rangeStart = if (epCount > chunkSize) {
+                            selectedChunk.coerceIn(0, ((epCount - 1) / chunkSize)) * chunkSize + 1
+                        } else 1
+                        val rangeEnd = if (epCount > chunkSize) minOf(epCount, rangeStart + chunkSize - 1) else epCount
+                        val visibleEpisodes = if (rangeEnd >= rangeStart) (rangeStart..rangeEnd).toList() else emptyList()
+
+                        item(key = "episodes_list_top_pad") { Spacer(modifier = Modifier.height(4.dp)) }
+
+                        items(visibleEpisodes, key = { "S${activeSeasonInfo.season}_E$it" }) { epNum ->
+                            val epHistory = episodeHistoryMap["${activeSeasonInfo.season}_$epNum"]
+                            val epDownload = downloadMap["${activeSeasonInfo.season}_$epNum"]
+                            val maxRes = activeSeasonInfo.resolutions
+                                ?.filter { it.epNum >= epNum }
+                                ?.maxOfOrNull { it.resolution }
+                            ZangetsuEpisodeCard(
+                                season = activeSeasonInfo.season,
+                                episode = epNum,
+                                metadata = seasonMetaMap[epNum],
+                                fallbackCoverUrl = heroImageUrl,
+                                defaultDurationMin = defaultRuntimeMin,
+                                maxResolution = maxRes,
+                                history = epHistory,
+                                downloadItem = epDownload,
+                                canDownload = !playableSubjectId.isNullOrBlank(),
+                                onClick = { onPlay(activeSeasonInfo.season, epNum) },
+                                onDownloadClick = { onDownloadSingle(activeSeasonInfo.season, epNum) },
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                    episodesResult is ApiResult.Loading || episodesResult == null -> {
+                        item(key = "episodes_loading") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(28.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator(color = CinemaRed, modifier = Modifier.size(28.dp))
+                            }
+                        }
+                    }
+                    episodesResult is ApiResult.Error -> {
+                        item(key = "episodes_error") {
+                            ErrorStatePanel(error = episodesResult, onRetry = onRetryEpisodes)
+                        }
+                    }
+                    else -> {
+                        item(key = "episodes_empty") {
+                            EmptyStatePanel(
+                                title = "No Episodes Available",
+                                subtitle = "No season or episode listings were returned for this series yet.",
+                                icon = Icons.Filled.Tv
+                            )
+                        }
+                    }
+                }
+            }
+
+            DetailTab.CAST -> {
+                if (isLoadingRichExtras && richExtras.cast.isEmpty()) {
+                    item(key = "cast_loading") {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(24.dp),
+                                .padding(36.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             CircularProgressIndicator(color = CinemaRed, modifier = Modifier.size(28.dp))
                         }
                     }
-                }
-                episodesResult is ApiResult.Error -> {
-                    item {
-                        ErrorStatePanel(error = episodesResult, onRetry = onRetryEpisodes)
-                    }
-                }
-                else -> {
-                    item {
-                        EmptyStatePanel(
-                            title = "No Episodes Available",
-                            subtitle = "No season or episode listings were returned for this series yet.",
-                            icon = Icons.Filled.Tv
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MetaPill(
-    text: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
-    iconTint: Color = TextSecondary
-) {
-    Surface(
-        color = ObsidianSurface,
-        shape = RoundedCornerShape(6.dp),
-        border = BorderStroke(1.dp, ObsidianCardBorder)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-        ) {
-            if (icon != null) {
-                Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(13.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-            }
-            Text(text = text, style = MaterialTheme.typography.labelMedium, color = TextPrimary)
-        }
-    }
-}
-
-@Composable
-private fun DownloadStatusBadge(item: DownloadItemEntity?) {
-    when (item?.status) {
-        DownloadStatus.COMPLETED -> {
-            Icon(
-                imageVector = Icons.Filled.DownloadDone,
-                contentDescription = "Downloaded",
-                tint = CinemaEmerald,
-                modifier = Modifier.size(22.dp)
-            )
-        }
-        DownloadStatus.DOWNLOADING -> {
-            CircularProgressIndicator(
-                progress = { item.progressFraction.coerceAtLeast(0.05f) },
-                color = CinemaRed,
-                trackColor = ObsidianElevated,
-                strokeWidth = 2.5.dp,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-        DownloadStatus.PREPARING, DownloadStatus.QUEUED -> {
-            CircularProgressIndicator(
-                color = CinemaRed,
-                strokeWidth = 2.dp,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-        DownloadStatus.FAILED -> {
-            Icon(
-                imageVector = Icons.Outlined.ErrorOutline,
-                contentDescription = "Retry download",
-                tint = CinemaRed,
-                modifier = Modifier.size(22.dp)
-            )
-        }
-        else -> {
-            Icon(
-                imageVector = Icons.Outlined.Download,
-                contentDescription = "Download",
-                tint = TextSecondary,
-                modifier = Modifier.size(22.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun EpisodeRowCard(
-    season: Int,
-    episode: Int,
-    maxResolution: Int?,
-    history: WatchHistoryEntity?,
-    downloadItem: DownloadItemEntity?,
-    canDownload: Boolean,
-    onClick: () -> Unit,
-    onDownloadClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        color = ObsidianSurface,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, ObsidianCardBorder),
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .testTag("episode_item_S${season}_E${episode}")
-    ) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    color = ObsidianElevated,
-                    shape = CircleShape,
-                    modifier = Modifier.size(40.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = "Play Episode $episode", tint = CinemaRed)
-                    }
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Episode $episode",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    val subtitle = buildString {
-                        append("Season $season")
-                        if (downloadItem?.status == DownloadStatus.COMPLETED) {
-                            append(" • Offline ready")
-                        } else if (downloadItem?.status == DownloadStatus.DOWNLOADING) {
-                            append(" • Downloading ${(downloadItem.progressFraction * 100).toInt()}%")
-                        } else if (history != null && history.positionMs > 5000L) {
-                            append(" • Paused at ${formatTimeMs(history.positionMs)}")
+                } else if (richExtras.cast.isEmpty()) {
+                    item(key = "cast_empty") {
+                        Box(modifier = Modifier.padding(top = 16.dp)) {
+                            EmptyStatePanel(
+                                title = "No Cast Information",
+                                subtitle = "Character and actor credits are not available for this title yet.",
+                                icon = Icons.Filled.People
+                            )
                         }
                     }
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (downloadItem?.status == DownloadStatus.COMPLETED) CinemaEmerald else TextSecondary
-                    )
-                }
-                if (maxResolution != null && maxResolution > 0) {
-                    Surface(
-                        color = ObsidianElevated,
-                        shape = RoundedCornerShape(6.dp),
-                        border = BorderStroke(1.dp, ObsidianCardBorder)
-                    ) {
-                        Text(
-                            text = if (maxResolution >= 2160) "4K" else "${maxResolution}p",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = TextPrimary,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                } else {
+                    item(key = "cast_spacer_top") { Spacer(modifier = Modifier.height(12.dp)) }
+                    items(richExtras.cast, key = { it.id }) { member ->
+                        CastMemberCard(
+                            member = member,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp)
                         )
                     }
-                    Spacer(modifier = Modifier.width(4.dp))
-                }
-                IconButton(
-                    onClick = onDownloadClick,
-                    enabled = canDownload || downloadItem != null,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("episode_download_S${season}_E${episode}")
-                ) {
-                    DownloadStatusBadge(item = downloadItem)
                 }
             }
-            if (history != null && history.progressFraction > 0f) {
-                LinearProgressIndicator(
-                    progress = { history.progressFraction },
-                    color = CinemaRed,
-                    trackColor = ObsidianElevated,
+
+            DetailTab.RELATIONS -> {
+                if (isLoadingRichExtras && richExtras.relations.isEmpty()) {
+                    item(key = "relations_loading") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(36.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(color = CinemaRed, modifier = Modifier.size(28.dp))
+                        }
+                    }
+                } else if (richExtras.relations.isEmpty()) {
+                    item(key = "relations_empty") {
+                        Box(modifier = Modifier.padding(top = 16.dp)) {
+                            EmptyStatePanel(
+                                title = "No Related Titles",
+                                subtitle = "Sequels, prequels, and related recommendations were not found.",
+                                icon = Icons.Outlined.MovieFilter
+                            )
+                        }
+                    }
+                } else {
+                    item(key = "relations_spacer_top") { Spacer(modifier = Modifier.height(12.dp)) }
+                    items(richExtras.relations, key = { "${it.relationLabel}_${it.subjectId}" }) { rel ->
+                        RelatedMediaCard(
+                            item = rel,
+                            onClick = { onOpenRelated(rel.subjectId) },
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+
+            DetailTab.DETAILS -> {
+                item(key = "details_info_section") {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    DetailsInfoSection(
+                        detail = detail,
+                        richExtras = richExtras,
+                        seasons = effectiveSeasons
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioDubsBlock(
+    dubs: List<com.example.data.model.DubOption>,
+    selectedDubId: String,
+    onSelectDub: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Filled.Language,
+                contentDescription = null,
+                tint = CinemaRed,
+                modifier = Modifier.size(19.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "Audio Dubs",
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = 16.5.sp,
+                    fontWeight = FontWeight.Bold
+                ),
+                color = TextPrimary
+            )
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(dubs, key = { it.subjectId!! }) { dub ->
+                val dubId = dub.subjectId!!
+                val selected = dubId == selectedDubId
+                Surface(
+                    color = if (selected) CinemaRed else ObsidianSurface,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (selected) CinemaRed else ObsidianCardBorder
+                    ),
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(3.dp)
-                )
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelectDub(dubId) }
+                        .testTag("detail_dub_$dubId")
+                ) {
+                    Text(
+                        text = dub.displayName,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontSize = 13.5.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                        ),
+                        color = if (selected) Color.White else TextSecondary,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                }
             }
         }
     }

@@ -13,12 +13,14 @@ import com.example.data.model.CaptionTrack
 import com.example.data.model.CatalogSourceMode
 import com.example.data.model.DetailResponse
 import com.example.data.model.DiagnosticsResponse
+import com.example.data.model.EpisodeMetadata
 import com.example.data.model.EpisodesResponse
 import com.example.data.model.HealthResponse
 import com.example.data.model.HomeFeed
 import com.example.data.model.MediaSummary
 import com.example.data.model.ProviderMediaFilter
 import com.example.data.model.ProviderSortOption
+import com.example.data.model.RichMediaExtras
 import com.example.data.model.SeasonInfo
 import com.example.data.model.StreamSource
 import com.example.data.model.StreamingServiceItem
@@ -31,6 +33,8 @@ import com.example.data.network.ZangetsuTmdbService
 import com.google.gson.JsonParseException
 import com.google.gson.JsonSyntaxException
 import com.google.gson.stream.MalformedJsonException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import retrofit2.HttpException
 import java.io.EOFException
@@ -71,6 +75,8 @@ class MovieBoxRepository(
     private var homeCache: CacheEntry<HomeFeed>? = null
     private val detailCache = ConcurrentHashMap<String, CacheEntry<DetailResponse>>()
     private val episodesCache = ConcurrentHashMap<String, CacheEntry<EpisodesResponse>>()
+    private val richExtrasCache = ConcurrentHashMap<String, CacheEntry<RichMediaExtras>>()
+    private val seasonEpMetaCache = ConcurrentHashMap<String, CacheEntry<Map<Int, EpisodeMetadata>>>()
     private val summaryCache = ConcurrentHashMap<String, MediaSummary>()
 
     private val nativeResolver by lazy { MovieBoxNativeResolver(appContext) }
@@ -866,10 +872,138 @@ class MovieBoxRepository(
         }
     }
 
+    suspend fun getRichMediaExtras(
+        subjectId: String,
+        detail: DetailResponse,
+        forceRefresh: Boolean = false
+    ): RichMediaExtras = coroutineScope {
+        val now = System.currentTimeMillis()
+        val cached = richExtrasCache[subjectId]
+        if (!forceRefresh && cached != null && (now - cached.cachedAtMs) < metadataTtlMs) {
+            return@coroutineScope cached.data
+        }
+
+        val title = detail.title.orEmpty().trim()
+        val year = detail.releaseDate?.take(4)
+        val genre = detail.genre.orEmpty()
+        val isLikelyAnime = subjectId.startsWith("anilist:") ||
+            genre.contains("Animation", ignoreCase = true) ||
+            genre.contains("Anime", ignoreCase = true) ||
+            detail.country.orEmpty().equals("JP", ignoreCase = true) ||
+            detail.country.orEmpty().contains("Japan", ignoreCase = true)
+
+        val aniDef = async {
+            when {
+                subjectId.startsWith("anilist:") -> {
+                    val aniId = subjectId.removePrefix("anilist:").toIntOrNull()
+                    runCatching { ZangetsuAniListService.fetchAniListRichExtras(anilistId = aniId) }.getOrNull()
+                }
+                isLikelyAnime && title.isNotBlank() -> {
+                    runCatching { ZangetsuAniListService.fetchAniListRichExtras(titleQuery = title) }.getOrNull()
+                }
+                else -> null
+            }
+        }
+
+        val tmdbDef = async {
+            val directTmdbId = if (subjectId.startsWith("tmdb:")) {
+                subjectId.substringAfterLast(":").toIntOrNull()
+            } else null
+            val resolvedTmdbId = directTmdbId ?: if (title.isNotBlank()) {
+                runCatching {
+                    ZangetsuTmdbService.findTmdbIdByTitle(title = title, isTv = detail.isSeries, year = year)
+                }.getOrNull()
+            } else null
+            if (resolvedTmdbId != null && resolvedTmdbId > 0) {
+                runCatching { ZangetsuTmdbService.fetchTmdbRichExtras(detail.isSeries, resolvedTmdbId) }.getOrNull()
+                    ?: RichMediaExtras(tmdbId = resolvedTmdbId)
+            } else null
+        }
+
+        val ani = aniDef.await()
+        val tmdb = tmdbDef.await()
+
+        val merged = if (isLikelyAnime && ani != null) {
+            ani.copy(
+                status = ani.status.ifBlank { tmdb?.status.orEmpty() },
+                creators = ani.creators.ifEmpty { tmdb?.creators.orEmpty() },
+                cast = ani.cast.ifEmpty { tmdb?.cast.orEmpty() },
+                relations = (ani.relations + tmdb?.relations.orEmpty()).distinctBy { it.subjectId }.take(20),
+                externalWebUrl = ani.externalWebUrl.ifBlank { tmdb?.externalWebUrl.orEmpty() },
+                tmdbId = tmdb?.tmdbId ?: ani.tmdbId,
+                bannerUrl = ani.bannerUrl ?: tmdb?.bannerUrl
+            )
+        } else if (tmdb != null) {
+            tmdb.copy(
+                status = tmdb.status.ifBlank { ani?.status.orEmpty() },
+                creators = tmdb.creators.ifEmpty { ani?.creators.orEmpty() },
+                cast = tmdb.cast.ifEmpty { ani?.cast.orEmpty() },
+                relations = (tmdb.relations + ani?.relations.orEmpty()).distinctBy { it.subjectId }.take(20),
+                externalWebUrl = tmdb.externalWebUrl.ifBlank { ani?.externalWebUrl.orEmpty() },
+                anilistId = ani?.anilistId ?: tmdb.anilistId,
+                bannerUrl = tmdb.bannerUrl ?: ani?.bannerUrl,
+                streamingEpisodeThumbnails = ani?.streamingEpisodeThumbnails.orEmpty()
+            )
+        } else {
+            ani ?: RichMediaExtras(
+                externalWebUrl = if (title.isNotBlank()) {
+                    "https://www.google.com/search?q=${java.net.URLEncoder.encode(title, "UTF-8")}"
+                } else ""
+            )
+        }
+
+        richExtrasCache[subjectId] = CacheEntry(merged, now)
+        merged
+    }
+
+    suspend fun getSeasonEpisodesMetadata(
+        subjectId: String,
+        title: String,
+        season: Int,
+        tmdbId: Int?,
+        year: String? = null,
+        forceRefresh: Boolean = false
+    ): Map<Int, EpisodeMetadata> {
+        if (season <= 0) return emptyMap()
+        val cacheKey = "${subjectId}_S$season"
+        val now = System.currentTimeMillis()
+        val cached = seasonEpMetaCache[cacheKey]
+        if (!forceRefresh && cached != null && (now - cached.cachedAtMs) < metadataTtlMs) {
+            return cached.data
+        }
+
+        val resolvedTmdbId = tmdbId
+            ?: richExtrasCache[subjectId]?.data?.tmdbId
+            ?: if (subjectId.startsWith("tmdb:tv:")) subjectId.substringAfterLast(":").toIntOrNull() else null
+            ?: if (title.isNotBlank()) {
+                runCatching { ZangetsuTmdbService.findTmdbIdByTitle(title = title, isTv = true, year = year) }.getOrNull()
+            } else null
+
+        val tmdbMeta = if (resolvedTmdbId != null && resolvedTmdbId > 0) {
+            runCatching { ZangetsuTmdbService.fetchSeasonEpisodeMetadata(resolvedTmdbId, season) }
+                .getOrNull().orEmpty()
+        } else emptyMap()
+
+        val result = if (tmdbMeta.isNotEmpty()) {
+            tmdbMeta
+        } else if (season == 1) {
+            richExtrasCache[subjectId]?.data?.streamingEpisodeThumbnails.orEmpty()
+        } else {
+            emptyMap()
+        }
+
+        if (result.isNotEmpty()) {
+            seasonEpMetaCache[cacheKey] = CacheEntry(result, now)
+        }
+        return result
+    }
+
     fun clearMemoryCaches() {
         homeCache = null
         detailCache.clear()
         episodesCache.clear()
+        richExtrasCache.clear()
+        seasonEpMetaCache.clear()
     }
 
     // ---------- Room Persistence ----------
