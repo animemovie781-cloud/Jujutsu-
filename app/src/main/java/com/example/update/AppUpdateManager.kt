@@ -58,18 +58,17 @@ data class AppUpdateUiState(
 object AppUpdateManager {
 
     /**
-     * Default GitHub repository in `owner/repo` format.
-     * Automatically overridden by GitHub Actions `GITHUB_REPOSITORY` during CI builds,
-     * and can also be changed anytime inside Settings -> App Updates.
+     * Public GitHub repository hosting official CineStream Releases & APK assets (`owner/repo`).
+     * Takes precedence over private source CI repos, and can be overridden anytime in Settings -> App Updates.
      */
-    const val DEFAULT_GITHUB_REPO: String = "animemovie781-cloud/Jujutsu-"
+    const val DEFAULT_GITHUB_REPO: String = "animemovie781-cloud/CineStream-Releases"
 
     fun resolveEffectiveRepo(userOverride: String): String {
         val fromUser = normalizeGitHubRepo(userOverride)
         if (!fromUser.isNullOrBlank()) return fromUser
-        val fromBuild = normalizeGitHubRepo(BuildConfig.GITHUB_UPDATE_REPO)
-        if (!fromBuild.isNullOrBlank()) return fromBuild
-        return normalizeGitHubRepo(DEFAULT_GITHUB_REPO).orEmpty()
+        val fromDefault = normalizeGitHubRepo(DEFAULT_GITHUB_REPO)
+        if (!fromDefault.isNullOrBlank()) return fromDefault
+        return normalizeGitHubRepo(BuildConfig.GITHUB_UPDATE_REPO).orEmpty()
     }
 
     /**
