@@ -268,6 +268,12 @@ object ZangetsuTmdbService {
         )
     }
 
+    suspend fun fetchTmdbSeasonsSummary(tmdbTvId: Int): List<SeasonInfo> {
+        if (tmdbTvId <= 0) return emptyList()
+        val json = getJson("/tv/$tmdbTvId") ?: return emptyList()
+        return extractTmdbSeasons(json)
+    }
+
     /**
      * Searches TMDB (TV or Movie) by title and returns the best matching TMDB ID.
      */

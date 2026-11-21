@@ -19,6 +19,9 @@ android {
     versionCode = 1
     versionName = "1.0"
 
+    val githubRepoEnv = (System.getenv("GITHUB_REPOSITORY") ?: "").trim().replace("\"", "")
+    buildConfigField("String", "GITHUB_UPDATE_REPO", "\"$githubRepoEnv\"")
+
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 

@@ -23,7 +23,10 @@ data class AppSettings(
     val subtitleTextScale: Float = 1.0f,
     val wifiOnlyHighQuality: Boolean = false,
     val downloadFolderUri: String = "",
-    val downloadFolderLabel: String = "Downloads › CineStream"
+    val downloadFolderLabel: String = "Downloads › CineStream",
+    val githubUpdateRepo: String = "",
+    val skippedUpdateVersion: String = "",
+    val autoCheckUpdates: Boolean = true
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -38,6 +41,9 @@ class SettingsDataStore(private val context: Context) {
         val WIFI_ONLY_HD = booleanPreferencesKey("wifi_only_hd")
         val DOWNLOAD_FOLDER_URI = stringPreferencesKey("download_folder_uri")
         val DOWNLOAD_FOLDER_LABEL = stringPreferencesKey("download_folder_label")
+        val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo")
+        val SKIPPED_UPDATE_VERSION = stringPreferencesKey("skipped_update_version")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
     }
 
     val settingsFlow: Flow<AppSettings> = context.cineStreamDataStore.data.map { prefs ->
@@ -50,7 +56,10 @@ class SettingsDataStore(private val context: Context) {
             subtitleTextScale = prefs[Keys.SUBTITLE_TEXT_SCALE] ?: 1.0f,
             wifiOnlyHighQuality = prefs[Keys.WIFI_ONLY_HD] ?: false,
             downloadFolderUri = prefs[Keys.DOWNLOAD_FOLDER_URI] ?: "",
-            downloadFolderLabel = prefs[Keys.DOWNLOAD_FOLDER_LABEL] ?: "Downloads › CineStream"
+            downloadFolderLabel = prefs[Keys.DOWNLOAD_FOLDER_LABEL] ?: "Downloads › CineStream",
+            githubUpdateRepo = prefs[Keys.GITHUB_UPDATE_REPO] ?: "",
+            skippedUpdateVersion = prefs[Keys.SKIPPED_UPDATE_VERSION] ?: "",
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true
         )
     }
 
@@ -87,5 +96,17 @@ class SettingsDataStore(private val context: Context) {
             it[Keys.DOWNLOAD_FOLDER_URI] = uri
             it[Keys.DOWNLOAD_FOLDER_LABEL] = label
         }
+    }
+
+    suspend fun setGithubUpdateRepo(repo: String) {
+        context.cineStreamDataStore.edit { it[Keys.GITHUB_UPDATE_REPO] = repo.trim() }
+    }
+
+    suspend fun setSkippedUpdateVersion(version: String) {
+        context.cineStreamDataStore.edit { it[Keys.SKIPPED_UPDATE_VERSION] = version.trim() }
+    }
+
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        context.cineStreamDataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
     }
 }

@@ -39,10 +39,12 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -50,6 +52,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -58,6 +62,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -591,11 +596,20 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     val settings by viewModel.appSettings.collectAsStateWithLifecycle()
     val healthState by viewModel.healthState.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     var cacheSizeText by remember {
         mutableStateOf(String.format(Locale.US, "%.1f MB", VideoCacheManager.getCacheSizeMb(context)))
     }
     var cacheMessage by remember { mutableStateOf<String?>(null) }
+    var repoInput by remember { mutableStateOf("") }
+    var repoError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(settings.githubUpdateRepo, updateState.configuredRepo) {
+        if (repoInput.isBlank()) {
+            repoInput = settings.githubUpdateRepo.ifBlank { updateState.configuredRepo }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -776,6 +790,138 @@ fun SettingsScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = CinemaRed)
                         ) {
                             Text("Test Direct Connectivity")
+                        }
+                    }
+                }
+            }
+
+            // App Updates (GitHub Releases)
+            item {
+                Surface(
+                    color = ObsidianSurface,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, ObsidianCardBorder)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.SystemUpdate,
+                                contentDescription = null,
+                                tint = CinemaRed,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "App Updates (GitHub Releases)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = "Current version: v${com.example.BuildConfig.VERSION_NAME}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Auto-check on launch", style = MaterialTheme.typography.bodyMedium, color = TextPrimary)
+                                Text(
+                                    "Notify when a newer GitHub Release is published.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            Switch(
+                                checked = settings.autoCheckUpdates,
+                                onCheckedChange = { enabled ->
+                                    scope.launch { viewModel.settingsStore.setAutoCheckUpdates(enabled) }
+                                },
+                                colors = SwitchDefaults.colors(checkedTrackColor = CinemaRed)
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        OutlinedTextField(
+                            value = repoInput,
+                            onValueChange = {
+                                repoInput = it
+                                repoError = null
+                            },
+                            label = { Text("GitHub Repository (owner/repo)") },
+                            placeholder = { Text("e.g. username/CineStream") },
+                            singleLine = true,
+                            isError = repoError != null,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = CinemaRed,
+                                unfocusedBorderColor = ObsidianCardBorder,
+                                focusedLabelColor = CinemaRed,
+                                unfocusedLabelColor = TextSecondary,
+                                focusedTextColor = TextPrimary,
+                                unfocusedTextColor = TextPrimary,
+                                cursorColor = CinemaRed
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_github_repo_input")
+                        )
+
+                        if (repoError != null) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(repoError!!, style = MaterialTheme.typography.bodySmall, color = CinemaRed)
+                        } else if (!updateState.statusMessage.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = updateState.statusMessage!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (updateState.statusMessage!!.contains("up to date", ignoreCase = true) ||
+                                    updateState.statusMessage!!.startsWith("Saved")
+                                ) CinemaEmerald else TextSecondary
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    repoError = viewModel.saveGitHubUpdateRepo(repoInput)
+                                },
+                                border = BorderStroke(1.dp, ObsidianCardBorder),
+                                modifier = Modifier.testTag("settings_save_repo_button")
+                            ) {
+                                Text("Save Repo", color = TextPrimary)
+                            }
+                            Button(
+                                enabled = !updateState.isChecking,
+                                onClick = {
+                                    val err = if (repoInput.isNotBlank()) viewModel.saveGitHubUpdateRepo(repoInput) else null
+                                    repoError = err
+                                    if (err == null) {
+                                        viewModel.checkForAppUpdates(manual = true)
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = CinemaRed),
+                                modifier = Modifier.testTag("settings_check_updates_button")
+                            ) {
+                                if (updateState.isChecking) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                                Text(if (updateState.isChecking) "Checking…" else "Check for Updates")
+                            }
                         }
                     }
                 }

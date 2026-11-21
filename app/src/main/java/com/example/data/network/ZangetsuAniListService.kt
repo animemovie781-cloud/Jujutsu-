@@ -613,6 +613,52 @@ object ZangetsuAniListService {
         )
     }
 
+    /**
+     * Fetches AniList streamingEpisodes (thumbnails & titles) for a specific season's AniList ID.
+     * Used as a fallback when TMDB lacks stills or season entries for Season 2+.
+     */
+    suspend fun fetchStreamingEpisodesById(
+        anilistId: Int,
+        seasonNumber: Int
+    ): Map<Int, EpisodeMetadata> {
+        if (anilistId <= 0) return emptyMap()
+        val query = """
+            query(${"$"}id: Int) {
+              Media(id: ${"$"}id, type: ANIME) {
+                duration
+                streamingEpisodes {
+                  title
+                  thumbnail
+                }
+              }
+            }
+        """.trimIndent()
+        val data = postGraphQl(query, JSONObject().put("id", anilistId)) ?: return emptyMap()
+        val media = data.optJSONObject("Media") ?: return emptyMap()
+        val defaultDuration = media.optInt("duration", 0).takeIf { it > 0 }
+        val streamEps = media.optJSONArray("streamingEpisodes") ?: return emptyMap()
+        val out = linkedMapOf<Int, EpisodeMetadata>()
+        val epRegex = Regex("""(?i)Episode\s+(\d+)\s*[-–:]?\s*(.*)""")
+        for (i in 0 until streamEps.length()) {
+            val seObj = streamEps.optJSONObject(i) ?: continue
+            val rawTitle = seObj.optString("title").takeUnless { it == "null" }.orEmpty().trim()
+            val thumb = seObj.optString("thumbnail").takeIf { it.isNotBlank() && it != "null" }
+            val match = epRegex.find(rawTitle)
+            val parsedEp = match?.groupValues?.getOrNull(1)?.toIntOrNull()
+            // Some sequels number streamingEpisodes sequentially starting at 1, others use absolute numbers
+            val epNum = if (parsedEp != null && parsedEp in 1..streamEps.length() + 4) parsedEp else (i + 1)
+            val cleanEpTitle = match?.groupValues?.getOrNull(2)?.trim()?.ifBlank { rawTitle } ?: rawTitle
+            out[epNum] = EpisodeMetadata(
+                season = seasonNumber,
+                episode = epNum,
+                title = cleanEpTitle,
+                thumbnailUrl = thumb,
+                runtimeMin = defaultDuration
+            )
+        }
+        return out
+    }
+
     private data class AnimeSeasonNode(
         val id: Int,
         val title: String,

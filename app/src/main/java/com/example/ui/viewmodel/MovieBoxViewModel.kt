@@ -28,6 +28,7 @@ import com.example.data.model.ProviderMediaFilter
 import com.example.data.model.ProviderSortOption
 import com.example.data.model.RichMediaExtras
 import com.example.data.model.ScheduleSheetState
+import com.example.data.model.SeasonInfo
 import com.example.data.model.StreamSource
 import com.example.data.model.StreamingServiceItem
 import com.example.data.model.SuggestItem
@@ -37,12 +38,17 @@ import com.example.data.preferences.SettingsDataStore
 import com.example.data.repository.ApiResult
 import com.example.data.repository.ErrorKind
 import com.example.data.repository.MovieBoxRepository
+import com.example.BuildConfig
 import com.example.player.SubtitleDelayProcessor
 import com.example.player.VideoCacheManager
+import com.example.update.AppUpdateDownloadState
+import com.example.update.AppUpdateManager
+import com.example.update.AppUpdateUiState
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -743,11 +749,14 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
                 }
                 if (effectiveDetail.isSeries) {
                     val activeSe = _detailState.value.selectedSeason.coerceAtLeast(1)
+                    val curSeasons = (_detailState.value.episodesState as? ApiResult.Success)?.data?.seasons
+                        ?: effectiveDetail.seasons.orEmpty()
                     loadSeasonEpisodeMetadata(
                         subjectId = subjectId,
                         title = effectiveDetail.title.orEmpty(),
                         season = activeSe,
                         tmdbId = extras.tmdbId,
+                        seasons = curSeasons,
                         year = effectiveDetail.releaseDate?.take(4),
                         forceRefresh = forceRefresh
                     )
@@ -911,6 +920,7 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
                             title = effectiveDetail.title.orEmpty(),
                             season = targetSeason,
                             tmdbId = curState.richExtras.tmdbId,
+                            seasons = enriched,
                             year = effectiveDetail.releaseDate?.take(4),
                             forceRefresh = forceRefresh
                         )
@@ -930,12 +940,15 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
         _detailState.update { it.copy(selectedSeason = season) }
         val state = _detailState.value
         val detail = (state.detailState as? ApiResult.Success)?.data ?: return
+        val curSeasons = (state.episodesState as? ApiResult.Success)?.data?.seasons
+            ?: detail.seasons.orEmpty()
         if (state.episodeMetadataBySeason[season].isNullOrEmpty()) {
             loadSeasonEpisodeMetadata(
                 subjectId = state.subjectId,
                 title = detail.title.orEmpty(),
                 season = season,
                 tmdbId = state.richExtras.tmdbId,
+                seasons = curSeasons,
                 year = detail.releaseDate?.take(4)
             )
         }
@@ -946,6 +959,7 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
         title: String,
         season: Int,
         tmdbId: Int?,
+        seasons: List<SeasonInfo> = emptyList(),
         year: String? = null,
         forceRefresh: Boolean = false
     ) {
@@ -956,6 +970,7 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
                 title = title,
                 season = season,
                 tmdbId = tmdbId,
+                seasons = seasons,
                 year = year,
                 forceRefresh = forceRefresh
             )
@@ -1562,6 +1577,186 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
     fun resetDownloadFolder() {
         viewModelScope.launch {
             settingsStore.setDownloadFolder("", "Downloads › CineStream")
+        }
+    }
+
+    // ---------- GitHub Releases App Updates ----------
+    private val _updateState = MutableStateFlow(
+        AppUpdateUiState(
+            configuredRepo = AppUpdateManager.resolveEffectiveRepo("")
+        )
+    )
+    val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
+
+    private var hasAutoCheckedUpdate = false
+    private var updateCheckJob: Job? = null
+    private var updateDownloadJob: Job? = null
+
+    fun saveGitHubUpdateRepo(rawInput: String): String? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) {
+            viewModelScope.launch { settingsStore.setGithubUpdateRepo("") }
+            val fallback = AppUpdateManager.resolveEffectiveRepo("")
+            _updateState.update {
+                it.copy(
+                    configuredRepo = fallback,
+                    statusMessage = if (fallback.isNotBlank()) "Using build repository: $fallback" else "Repository cleared."
+                )
+            }
+            return null
+        }
+        val normalized = AppUpdateManager.normalizeGitHubRepo(trimmed)
+            ?: return "Enter a valid GitHub repo like owner/repo or https://github.com/owner/repo"
+        viewModelScope.launch {
+            settingsStore.setGithubUpdateRepo(normalized)
+        }
+        _updateState.update {
+            it.copy(
+                configuredRepo = normalized,
+                statusMessage = "Saved $normalized"
+            )
+        }
+        return null
+    }
+
+    fun checkForAppUpdates(manual: Boolean = false) {
+        if (!manual && hasAutoCheckedUpdate) return
+        updateCheckJob?.cancel()
+        updateCheckJob = viewModelScope.launch {
+            val prefs = settingsStore.settingsFlow.first()
+            val repo = AppUpdateManager.resolveEffectiveRepo(prefs.githubUpdateRepo)
+            _updateState.update { it.copy(configuredRepo = repo) }
+
+            if (!manual) {
+                hasAutoCheckedUpdate = true
+                if (!prefs.autoCheckUpdates || repo.isBlank()) return@launch
+            } else if (repo.isBlank()) {
+                _updateState.update {
+                    it.copy(
+                        isChecking = false,
+                        statusMessage = "Add your GitHub repository (owner/repo) above to check for releases."
+                    )
+                }
+                return@launch
+            }
+
+            _updateState.update {
+                it.copy(
+                    isChecking = true,
+                    statusMessage = if (manual) "Checking GitHub Releases ($repo)…" else it.statusMessage
+                )
+            }
+
+            val result = AppUpdateManager.fetchLatestRelease(repo)
+            result.onSuccess { release ->
+                val currentVersion = BuildConfig.VERSION_NAME
+                val newer = AppUpdateManager.isNewerVersion(release.versionName, currentVersion)
+                val isSkipped = !manual &&
+                    prefs.skippedUpdateVersion.isNotBlank() &&
+                    AppUpdateManager.normalizeVersion(prefs.skippedUpdateVersion) ==
+                    AppUpdateManager.normalizeVersion(release.versionName)
+
+                if (newer && !isSkipped) {
+                    _updateState.update {
+                        it.copy(
+                            isChecking = false,
+                            availableRelease = release,
+                            showDialog = true,
+                            downloadState = AppUpdateDownloadState.Idle,
+                            statusMessage = "Update available: v${release.versionName}"
+                        )
+                    }
+                } else {
+                    _updateState.update {
+                        it.copy(
+                            isChecking = false,
+                            availableRelease = if (newer) release else null,
+                            showDialog = false,
+                            statusMessage = if (manual) {
+                                "You're up to date (v$currentVersion • Latest: v${release.versionName})"
+                            } else it.statusMessage
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                _updateState.update {
+                    it.copy(
+                        isChecking = false,
+                        statusMessage = if (manual) {
+                            err.message ?: "Unable to check GitHub Releases."
+                        } else it.statusMessage
+                    )
+                }
+            }
+        }
+    }
+
+    fun startAppUpdateDownload() {
+        val release = _updateState.value.availableRelease ?: return
+        if (_updateState.value.downloadState is AppUpdateDownloadState.Downloading) return
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            _updateState.update {
+                it.copy(
+                    downloadState = AppUpdateDownloadState.Downloading(
+                        progressPercent = 0,
+                        downloadedBytes = 0L,
+                        totalBytes = release.apkSizeBytes
+                    )
+                )
+            }
+            val result = AppUpdateManager.downloadReleaseApk(
+                context = getApplication(),
+                release = release,
+                onProgress = { pct, downloaded, total ->
+                    _updateState.update {
+                        it.copy(
+                            downloadState = AppUpdateDownloadState.Downloading(
+                                progressPercent = pct,
+                                downloadedBytes = downloaded,
+                                totalBytes = total
+                            )
+                        )
+                    }
+                }
+            )
+            result.onSuccess { completed ->
+                _updateState.update { it.copy(downloadState = completed) }
+            }.onFailure { err ->
+                _updateState.update {
+                    it.copy(
+                        downloadState = AppUpdateDownloadState.Error(
+                            err.message ?: "Download failed. Please try again."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun skipCurrentUpdate() {
+        val ver = _updateState.value.availableRelease?.versionName.orEmpty()
+        updateDownloadJob?.cancel()
+        if (ver.isNotBlank()) {
+            viewModelScope.launch {
+                settingsStore.setSkippedUpdateVersion(ver)
+            }
+        }
+        _updateState.update {
+            it.copy(
+                showDialog = false,
+                downloadState = AppUpdateDownloadState.Idle
+            )
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        if (_updateState.value.downloadState is AppUpdateDownloadState.Downloading) return
+        _updateState.update {
+            it.copy(
+                showDialog = false,
+                downloadState = AppUpdateDownloadState.Idle
+            )
         }
     }
 }

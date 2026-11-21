@@ -77,6 +77,8 @@ class MovieBoxRepository(
     private val episodesCache = ConcurrentHashMap<String, CacheEntry<EpisodesResponse>>()
     private val richExtrasCache = ConcurrentHashMap<String, CacheEntry<RichMediaExtras>>()
     private val seasonEpMetaCache = ConcurrentHashMap<String, CacheEntry<Map<Int, EpisodeMetadata>>>()
+    private val tmdbSeasonsSummaryCache = ConcurrentHashMap<Int, CacheEntry<List<SeasonInfo>>>()
+    private val tmdbRawSeasonCache = ConcurrentHashMap<String, CacheEntry<Map<Int, EpisodeMetadata>>>()
     private val summaryCache = ConcurrentHashMap<String, MediaSummary>()
 
     private val nativeResolver by lazy { MovieBoxNativeResolver(appContext) }
@@ -956,16 +958,60 @@ class MovieBoxRepository(
         merged
     }
 
+    private suspend fun getTmdbSeasonsSummaryCached(
+        tmdbTvId: Int,
+        forceRefresh: Boolean
+    ): List<SeasonInfo> {
+        val now = System.currentTimeMillis()
+        val cached = tmdbSeasonsSummaryCache[tmdbTvId]
+        if (!forceRefresh && cached != null && (now - cached.cachedAtMs) < metadataTtlMs) {
+            return cached.data
+        }
+        val fetched = runCatching { ZangetsuTmdbService.fetchTmdbSeasonsSummary(tmdbTvId) }
+            .getOrNull().orEmpty()
+        if (fetched.isNotEmpty()) {
+            tmdbSeasonsSummaryCache[tmdbTvId] = CacheEntry(fetched, now)
+        }
+        return fetched
+    }
+
+    private suspend fun getTmdbRawSeasonCached(
+        tmdbTvId: Int,
+        tmdbSeasonNumber: Int,
+        forceRefresh: Boolean
+    ): Map<Int, EpisodeMetadata> {
+        val rawKey = "${tmdbTvId}_S$tmdbSeasonNumber"
+        val now = System.currentTimeMillis()
+        val cached = tmdbRawSeasonCache[rawKey]
+        if (!forceRefresh && cached != null && (now - cached.cachedAtMs) < metadataTtlMs) {
+            return cached.data
+        }
+        val fetched = runCatching { ZangetsuTmdbService.fetchSeasonEpisodeMetadata(tmdbTvId, tmdbSeasonNumber) }
+            .getOrNull().orEmpty()
+        if (fetched.isNotEmpty()) {
+            tmdbRawSeasonCache[rawKey] = CacheEntry(fetched, now)
+        }
+        return fetched
+    }
+
     suspend fun getSeasonEpisodesMetadata(
         subjectId: String,
         title: String,
         season: Int,
         tmdbId: Int?,
+        seasons: List<SeasonInfo> = emptyList(),
         year: String? = null,
         forceRefresh: Boolean = false
     ): Map<Int, EpisodeMetadata> {
         if (season <= 0) return emptyMap()
-        val cacheKey = "${subjectId}_S$season"
+
+        val appSeasons = seasons.ifEmpty { episodesCache[subjectId]?.data?.seasons.orEmpty() }
+            .sortedBy { it.season }
+        val targetSeasonInfo = appSeasons.firstOrNull { it.season == season }
+        val expectedCount = targetSeasonInfo?.episodeCount?.takeIf { it > 0 } ?: 0
+        val appOffset = appSeasons.filter { it.season < season }.sumOf { it.episodeCount.coerceAtLeast(0) }
+
+        val cacheKey = "${subjectId}_S${season}_o${appOffset}_c$expectedCount"
         val now = System.currentTimeMillis()
         val cached = seasonEpMetaCache[cacheKey]
         if (!forceRefresh && cached != null && (now - cached.cachedAtMs) < metadataTtlMs) {
@@ -979,23 +1025,123 @@ class MovieBoxRepository(
                 runCatching { ZangetsuTmdbService.findTmdbIdByTitle(title = title, isTv = true, year = year) }.getOrNull()
             } else null
 
-        val tmdbMeta = if (resolvedTmdbId != null && resolvedTmdbId > 0) {
-            runCatching { ZangetsuTmdbService.fetchSeasonEpisodeMetadata(resolvedTmdbId, season) }
-                .getOrNull().orEmpty()
-        } else emptyMap()
+        val mapped = linkedMapOf<Int, EpisodeMetadata>()
 
-        val result = if (tmdbMeta.isNotEmpty()) {
-            tmdbMeta
-        } else if (season == 1) {
-            richExtrasCache[subjectId]?.data?.streamingEpisodeThumbnails.orEmpty()
-        } else {
-            emptyMap()
+        if (resolvedTmdbId != null && resolvedTmdbId > 0) {
+            val tmdbSeasons = getTmdbSeasonsSummaryCached(resolvedTmdbId, forceRefresh)
+                .sortedBy { it.season }
+            val directTmdbSeason = tmdbSeasons.firstOrNull { it.season == season && it.episodeCount > 0 }
+            val tmdbPriorSum = tmdbSeasons.filter { it.season < season }.sumOf { it.episodeCount.coerceAtLeast(0) }
+
+            val useDirectSeason = when {
+                season == 1 -> directTmdbSeason != null || tmdbSeasons.isEmpty()
+                directTmdbSeason == null -> false
+                appSeasons.size <= 1 -> true
+                kotlin.math.abs(appOffset - tmdbPriorSum) <= 3 -> true
+                else -> false
+            }
+
+            if (useDirectSeason) {
+                val rawDirect = getTmdbRawSeasonCached(resolvedTmdbId, season, forceRefresh)
+                if (rawDirect.isNotEmpty()) {
+                    val limit = if (expectedCount > 0) expectedCount else Int.MAX_VALUE
+                    rawDirect.forEach { (epNum, meta) ->
+                        if (epNum in 1..limit) {
+                            mapped[epNum] = meta.copy(season = season, episode = epNum)
+                        }
+                    }
+                }
+            }
+
+            // Cumulative absolute-episode mapping across TMDB seasons
+            // Handles anime like Tokyo Revengers (all 50 eps in TMDB S1), Spy x Family, Attack on Titan split cours, etc.
+            if (mapped.isEmpty() && tmdbSeasons.isNotEmpty()) {
+                val startAbs = appOffset + 1
+                val endAbs = if (expectedCount > 0) appOffset + expectedCount else Int.MAX_VALUE
+                var runningCursor = 0
+                for (tmdbSe in tmdbSeasons) {
+                    val seLen = tmdbSe.episodeCount.coerceAtLeast(0)
+                    if (seLen == 0) continue
+                    val seStartAbs = runningCursor + 1
+                    val seEndAbs = runningCursor + seLen
+                    val ovStart = maxOf(startAbs, seStartAbs)
+                    val ovEnd = minOf(endAbs, seEndAbs)
+                    if (ovStart <= ovEnd) {
+                        val rawMap = getTmdbRawSeasonCached(resolvedTmdbId, tmdbSe.season, forceRefresh)
+                        for (absEp in ovStart..ovEnd) {
+                            val tmdbLocalEp = absEp - runningCursor
+                            val appLocalEp = absEp - appOffset
+                            val meta = rawMap[tmdbLocalEp] ?: rawMap[absEp]
+                            if (meta != null && appLocalEp > 0) {
+                                mapped[appLocalEp] = meta.copy(season = season, episode = appLocalEp)
+                            }
+                        }
+                    }
+                    runningCursor += seLen
+                    if (runningCursor >= endAbs) break
+                }
+            }
+
+            // Safety fallback 1: if TMDB season 1 actually holds more episodes than its summary reported, slice by offset
+            if (mapped.isEmpty() && season > 1 && appOffset > 0) {
+                val rawS1 = getTmdbRawSeasonCached(resolvedTmdbId, 1, forceRefresh)
+                val maxS1Key = rawS1.keys.maxOrNull() ?: 0
+                if (maxS1Key > appOffset) {
+                    val endAbs = if (expectedCount > 0) minOf(maxS1Key, appOffset + expectedCount) else maxS1Key
+                    for (absEp in (appOffset + 1)..endAbs) {
+                        val appLocalEp = absEp - appOffset
+                        val meta = rawS1[absEp]
+                        if (meta != null && appLocalEp > 0) {
+                            mapped[appLocalEp] = meta.copy(season = season, episode = appLocalEp)
+                        }
+                    }
+                }
+            }
+
+            // Safety fallback 2: direct TMDB season if still empty
+            if (mapped.isEmpty() && !useDirectSeason && directTmdbSeason != null) {
+                val rawDirect = getTmdbRawSeasonCached(resolvedTmdbId, season, forceRefresh)
+                rawDirect.forEach { (epNum, meta) ->
+                    mapped[epNum] = meta.copy(season = season, episode = epNum)
+                }
+            }
         }
 
-        if (result.isNotEmpty()) {
-            seasonEpMetaCache[cacheKey] = CacheEntry(result, now)
+        // AniList streamingEpisodes fallback (for Season 1 AND Season 2+ sequels when TMDB lacks data/thumbnails)
+        val missingThumbs = mapped.isEmpty() ||
+            (expectedCount > 0 && mapped.size < expectedCount) ||
+            mapped.values.any { it.thumbnailUrl.isNullOrBlank() }
+
+        if (missingThumbs) {
+            val aniFallback: Map<Int, EpisodeMetadata> = when {
+                season == 1 -> richExtrasCache[subjectId]?.data?.streamingEpisodeThumbnails.orEmpty()
+                targetSeasonInfo?.subjectId?.startsWith("anilist:") == true -> {
+                    val aniSeasonId = targetSeasonInfo.subjectId.removePrefix("anilist:").toIntOrNull()
+                    if (aniSeasonId != null && aniSeasonId > 0) {
+                        runCatching { ZangetsuAniListService.fetchStreamingEpisodesById(aniSeasonId, season) }
+                            .getOrNull().orEmpty()
+                    } else emptyMap()
+                }
+                else -> emptyMap()
+            }
+
+            aniFallback.forEach { (epNum, aniMeta) ->
+                val existing = mapped[epNum]
+                if (existing == null) {
+                    mapped[epNum] = aniMeta.copy(season = season, episode = epNum)
+                } else if (existing.thumbnailUrl.isNullOrBlank() && !aniMeta.thumbnailUrl.isNullOrBlank()) {
+                    mapped[epNum] = existing.copy(
+                        thumbnailUrl = aniMeta.thumbnailUrl,
+                        title = existing.title.ifBlank { aniMeta.title }
+                    )
+                }
+            }
         }
-        return result
+
+        if (mapped.isNotEmpty()) {
+            seasonEpMetaCache[cacheKey] = CacheEntry(mapped, now)
+        }
+        return mapped
     }
 
     fun clearMemoryCaches() {
@@ -1004,6 +1150,8 @@ class MovieBoxRepository(
         episodesCache.clear()
         richExtrasCache.clear()
         seasonEpMetaCache.clear()
+        tmdbSeasonsSummaryCache.clear()
+        tmdbRawSeasonCache.clear()
     }
 
     // ---------- Room Persistence ----------

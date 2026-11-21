@@ -1,6 +1,8 @@
 package com.example
 
+import android.app.DownloadManager
 import android.app.PictureInPictureParams
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -33,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -47,6 +50,7 @@ import coil.ImageLoader
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.example.data.network.MovieBoxApiClient
+import com.example.ui.components.AppUpdateDialog
 import com.example.ui.components.ZangetsuDockTab
 import com.example.ui.components.ZangetsuFloatingDockOverlay
 import com.example.ui.components.ZangetsuNavigationRail
@@ -149,11 +153,13 @@ fun CineStreamRoot(
     onPlayerRouteChanged: (Boolean) -> Unit,
     viewModel: MovieBoxViewModel = viewModel()
 ) {
+    val context = LocalContext.current
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
     val currentRoute = currentDestination?.route
     val catalogMode by viewModel.catalogSourceMode.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     val isTopLevel = currentRoute in zangetsuDockTabs.map { it.route } ||
         currentRoute == Routes.SEARCH ||
@@ -168,6 +174,9 @@ fun CineStreamRoot(
         modeBarOpen = false
         if (currentRoute != Routes.HOME) {
             dockCollapsed = false
+        }
+        if (currentRoute == Routes.HOME) {
+            viewModel.checkForAppUpdates(manual = false)
         }
     }
 
@@ -408,6 +417,46 @@ fun CineStreamRoot(
                     )
                 }
             }
+        }
+
+        val pendingRelease = updateState.availableRelease
+        if (updateState.showDialog && pendingRelease != null) {
+            AppUpdateDialog(
+                release = pendingRelease,
+                downloadState = updateState.downloadState,
+                onSkip = { viewModel.skipCurrentUpdate() },
+                onLater = { viewModel.dismissUpdateDialog() },
+                onUpdate = { viewModel.startAppUpdateDownload() },
+                onOpenDownloads = {
+                    val opened = runCatching {
+                        context.startActivity(
+                            Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                    }.isSuccess
+                    if (!opened) {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(pendingRelease.htmlUrl)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        }
+                    }
+                    viewModel.dismissUpdateDialog()
+                },
+                onOpenReleasePage = {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(pendingRelease.htmlUrl)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                    }
+                    viewModel.dismissUpdateDialog()
+                }
+            )
         }
     }
 }
