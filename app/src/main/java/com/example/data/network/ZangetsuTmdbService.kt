@@ -568,6 +568,69 @@ object ZangetsuTmdbService {
         interleaved.distinctBy { it.subjectId }
     }
 
+    val TMDB_GENRES: List<String> = listOf(
+        "Action",
+        "Adventure",
+        "Animation",
+        "Comedy",
+        "Crime",
+        "Documentary",
+        "Drama",
+        "Family",
+        "Fantasy",
+        "History",
+        "Horror",
+        "Music",
+        "Mystery",
+        "Romance",
+        "Sci-Fi",
+        "Thriller",
+        "War",
+        "Western"
+    )
+
+    suspend fun fetchGenreBackdrops(genres: List<String> = TMDB_GENRES): Map<String, String> = coroutineScope {
+        val deferreds = genres.map { genreName ->
+            val genreId = movieGenres.entries.firstOrNull {
+                it.value.equals(genreName, ignoreCase = true)
+            }?.key
+            genreName to async {
+                if (genreId == null) emptyList<String>()
+                else {
+                    val json = getJson(
+                        "/discover/movie",
+                        mapOf(
+                            "page" to "1",
+                            "with_genres" to genreId.toString(),
+                            "sort_by" to "popularity.desc"
+                        )
+                    )
+                    val arr = json?.optJSONArray("results")
+                    buildList {
+                        if (arr != null) {
+                            for (i in 0 until minOf(arr.length(), 10)) {
+                                val bp = arr.optJSONObject(i)?.optString("backdrop_path")
+                                    ?.takeIf { it.isNotBlank() && it != "null" }
+                                if (bp != null) add("$TMDB_IMG_BACKDROP$bp")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val used = mutableSetOf<String>()
+        val out = linkedMapOf<String, String>()
+        deferreds.forEach { (genreName, def) ->
+            val candidates = runCatching { def.await() }.getOrDefault(emptyList())
+            val pick = candidates.firstOrNull { it !in used } ?: candidates.firstOrNull()
+            if (!pick.isNullOrBlank()) {
+                used.add(pick)
+                out[genreName] = pick
+            }
+        }
+        out
+    }
+
     suspend fun discoverByProvider(
         providerId: Int,
         region: String = "IN",

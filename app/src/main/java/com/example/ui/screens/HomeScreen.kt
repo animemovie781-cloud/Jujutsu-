@@ -112,6 +112,7 @@ fun HomeScreen(
     onOpenContinueWatching: () -> Unit,
     onOpenWatchlist: () -> Unit,
     onOpenDownloads: () -> Unit = onOpenWatchlist,
+    onOpenGenres: () -> Unit = {},
     onOpenStreamingService: (StreamingServiceItem) -> Unit = { viewModel.openStreamingProvider(it) },
     onDockCollapsedChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier
@@ -162,7 +163,7 @@ fun HomeScreen(
                     onOpenDetail = handleSummaryOpen,
                     onResumeHistory = { entry -> onPlayNow(entry.subjectId, entry.season, entry.episode) },
                     onOpenSchedule = { viewModel.openScheduleSheet() },
-                    onOpenGenres = { viewModel.openGenreSheet("Action") },
+                    onOpenGenres = onOpenGenres,
                     onOpenContinueWatching = onOpenContinueWatching,
                     onOpenStreamingService = onOpenStreamingService,
                     onSeeAllSection = { section -> seeAllSection = section },

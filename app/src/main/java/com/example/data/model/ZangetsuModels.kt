@@ -63,6 +63,27 @@ data class GenreSheetState(
     val errorMessage: String? = null
 )
 
+data class GenreCardItem(
+    val name: String,
+    val backdropUrl: String = ""
+)
+
+data class GenresGridState(
+    val isLoading: Boolean = false,
+    val mode: CatalogSourceMode = CatalogSourceMode.ANIME,
+    val genres: List<GenreCardItem> = emptyList()
+)
+
+data class GenreCatalogState(
+    val genre: String = "",
+    val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val page: Int = 1,
+    val hasMore: Boolean = true,
+    val items: List<MediaSummary> = emptyList(),
+    val errorMessage: String? = null
+)
+
 enum class DetailTab(val label: String) {
     EPISODES("Episodes"),
     CAST("Cast"),

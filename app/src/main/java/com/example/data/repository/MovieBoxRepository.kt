@@ -15,6 +15,7 @@ import com.example.data.model.DetailResponse
 import com.example.data.model.DiagnosticsResponse
 import com.example.data.model.EpisodeMetadata
 import com.example.data.model.EpisodesResponse
+import com.example.data.model.GenreCardItem
 import com.example.data.model.HealthResponse
 import com.example.data.model.HomeFeed
 import com.example.data.model.MediaSummary
@@ -79,6 +80,7 @@ class MovieBoxRepository(
     private val seasonEpMetaCache = ConcurrentHashMap<String, CacheEntry<Map<Int, EpisodeMetadata>>>()
     private val tmdbSeasonsSummaryCache = ConcurrentHashMap<Int, CacheEntry<List<SeasonInfo>>>()
     private val tmdbRawSeasonCache = ConcurrentHashMap<String, CacheEntry<Map<Int, EpisodeMetadata>>>()
+    private val genreCardsCache = ConcurrentHashMap<CatalogSourceMode, CacheEntry<List<GenreCardItem>>>()
     private val summaryCache = ConcurrentHashMap<String, MediaSummary>()
 
     private val nativeResolver by lazy { MovieBoxNativeResolver(appContext) }
@@ -216,14 +218,52 @@ class MovieBoxRepository(
         }
     }
 
-    suspend fun discoverByGenre(genre: String, mode: CatalogSourceMode): ApiResult<List<MediaSummary>> {
+    fun getGenreNamesForMode(mode: CatalogSourceMode): List<String> {
+        return when (mode) {
+            CatalogSourceMode.ANIME -> ZangetsuAniListService.ANIME_GENRES
+            CatalogSourceMode.MOVIE_TV, CatalogSourceMode.MOVIEBOX -> ZangetsuTmdbService.TMDB_GENRES
+        }
+    }
+
+    suspend fun getGenreCards(
+        mode: CatalogSourceMode,
+        forceRefresh: Boolean = false
+    ): List<GenreCardItem> {
+        val now = System.currentTimeMillis()
+        val cached = genreCardsCache[mode]
+        if (!forceRefresh && cached != null && (now - cached.cachedAtMs) < metadataTtlMs &&
+            cached.data.any { it.backdropUrl.isNotBlank() }
+        ) {
+            return cached.data
+        }
+        val names = getGenreNamesForMode(mode)
+        val backdrops = runCatching {
+            when (mode) {
+                CatalogSourceMode.ANIME -> ZangetsuAniListService.fetchGenreBackdrops(names)
+                CatalogSourceMode.MOVIE_TV, CatalogSourceMode.MOVIEBOX -> ZangetsuTmdbService.fetchGenreBackdrops(names)
+            }
+        }.getOrDefault(emptyMap())
+        val cards = names.map { name ->
+            GenreCardItem(name = name, backdropUrl = backdrops[name].orEmpty())
+        }
+        if (backdrops.isNotEmpty()) {
+            genreCardsCache[mode] = CacheEntry(cards, now)
+        }
+        return cards
+    }
+
+    suspend fun discoverByGenre(
+        genre: String,
+        mode: CatalogSourceMode,
+        page: Int = 1
+    ): ApiResult<List<MediaSummary>> {
         return try {
             val list = when (mode) {
-                CatalogSourceMode.ANIME -> ZangetsuAniListService.fetchAnimeByGenre(genre)
-                CatalogSourceMode.MOVIE_TV -> ZangetsuTmdbService.discoverByGenre(genre)
+                CatalogSourceMode.ANIME -> ZangetsuAniListService.fetchAnimeByGenre(genre, page)
+                CatalogSourceMode.MOVIE_TV -> ZangetsuTmdbService.discoverByGenre(genre, page)
                 CatalogSourceMode.MOVIEBOX -> {
-                    val tmdb = ZangetsuTmdbService.discoverByGenre(genre)
-                    tmdb.ifEmpty { ZangetsuAniListService.fetchAnimeByGenre(genre) }
+                    val tmdb = ZangetsuTmdbService.discoverByGenre(genre, page)
+                    tmdb.ifEmpty { ZangetsuAniListService.fetchAnimeByGenre(genre, page) }
                 }
             }
             cacheSummaries(list)
@@ -1152,6 +1192,7 @@ class MovieBoxRepository(
         seasonEpMetaCache.clear()
         tmdbSeasonsSummaryCache.clear()
         tmdbRawSeasonCache.clear()
+        genreCardsCache.clear()
     }
 
     // ---------- Room Persistence ----------

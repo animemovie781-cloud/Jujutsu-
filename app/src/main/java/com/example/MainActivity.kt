@@ -58,6 +58,8 @@ import com.example.ui.screens.ContinueWatchingScreen
 import com.example.ui.screens.DetailScreen
 import com.example.ui.screens.DownloadDetailScreen
 import com.example.ui.screens.DownloadsScreen
+import com.example.ui.screens.GenreCatalogScreen
+import com.example.ui.screens.GenresScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.MoviesScreen
 import com.example.ui.screens.PlayerScreen
@@ -88,11 +90,14 @@ object Routes {
     const val DOWNLOADS = "downloads"
     const val DOWNLOAD_DETAIL = "download_detail/{rootSubjectId}"
     const val STREAMING_PROVIDER = "streaming_provider/{providerId}"
+    const val GENRES = "genres"
+    const val GENRE_CATALOG = "genre_catalog/{genre}"
     const val SETTINGS = "settings"
 
     fun detail(subjectId: String) = "detail/$subjectId"
     fun downloadDetail(rootSubjectId: String) = "download_detail/${Uri.encode(rootSubjectId)}"
     fun streamingProvider(providerId: Int) = "streaming_provider/$providerId"
+    fun genreCatalog(genre: String) = "genre_catalog/${Uri.encode(genre)}"
     fun player(subjectId: String, se: Int = 0, ep: Int = 0) = "player/$subjectId?se=$se&ep=$ep"
 }
 
@@ -232,6 +237,7 @@ fun CineStreamRoot(
                             onOpenContinueWatching = { navController.navigate(Routes.CONTINUE_WATCHING) },
                             onOpenWatchlist = { navigateTab(Routes.WATCHLIST) },
                             onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) },
+                            onOpenGenres = { navController.navigate(Routes.GENRES) },
                             onOpenStreamingService = { service ->
                                 viewModel.openStreamingProvider(service)
                                 navController.navigate(Routes.streamingProvider(service.providerId))
@@ -371,6 +377,29 @@ fun CineStreamRoot(
                         val providerId = entry.arguments?.getInt("providerId") ?: 0
                         StreamingProviderScreen(
                             providerId = providerId,
+                            viewModel = viewModel,
+                            onBack = { navController.popBackStack() },
+                            onOpenDetail = { id -> navController.navigate(Routes.detail(id)) }
+                        )
+                    }
+
+                    composable(Routes.GENRES) {
+                        GenresScreen(
+                            viewModel = viewModel,
+                            onBack = { navController.popBackStack() },
+                            onSelectGenre = { genre ->
+                                navController.navigate(Routes.genreCatalog(genre))
+                            }
+                        )
+                    }
+
+                    composable(
+                        route = Routes.GENRE_CATALOG,
+                        arguments = listOf(navArgument("genre") { type = NavType.StringType })
+                    ) { entry ->
+                        val genre = Uri.decode(entry.arguments?.getString("genre").orEmpty())
+                        GenreCatalogScreen(
+                            genre = genre,
                             viewModel = viewModel,
                             onBack = { navController.popBackStack() },
                             onOpenDetail = { id -> navController.navigate(Routes.detail(id)) }

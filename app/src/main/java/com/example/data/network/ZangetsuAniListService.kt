@@ -144,17 +144,105 @@ object ZangetsuAniListService {
         return out.distinctBy { "${it.media.subjectId}_${it.episode}" }
     }
 
-    suspend fun fetchAnimeByGenre(genre: String): List<MediaSummary> {
+    val ANIME_GENRES: List<String> = listOf(
+        "Action",
+        "Adventure",
+        "Comedy",
+        "Drama",
+        "Ecchi",
+        "Fantasy",
+        "Horror",
+        "Mahou Shoujo",
+        "Mecha",
+        "Music",
+        "Mystery",
+        "Psychological",
+        "Romance",
+        "Sci-Fi",
+        "Slice of Life",
+        "Sports",
+        "Supernatural",
+        "Thriller"
+    )
+
+    /**
+     * Fetches unique widescreen anime banner images for all 18 AniList genres in a single
+     * aliased GraphQL query so the Genres screen loads fast without rate-limit hits.
+     */
+    suspend fun fetchGenreBackdrops(genres: List<String> = ANIME_GENRES): Map<String, String> {
+        if (genres.isEmpty()) return emptyMap()
+        val aliases = genres.mapIndexed { idx, genre ->
+            val escaped = genre.replace("\\", "\\\\").replace("\"", "\\\"")
+            """
+              g$idx: Page(page: 1, perPage: 8) {
+                media(type: ANIME, genre: "$escaped", sort: POPULARITY_DESC, isAdult: false) {
+                  bannerImage
+                  coverImage {
+                    extraLarge
+                    large
+                  }
+                }
+              }
+            """.trimIndent()
+        }.joinToString("\n")
+        val query = "query {\n$aliases\n}"
+        val data = postGraphQl(query, JSONObject()) ?: return emptyMap()
+
+        val result = linkedMapOf<String, String>()
+        val usedUrls = mutableSetOf<String>()
+
+        genres.forEachIndexed { idx, genre ->
+            val arr = data.optJSONObject("g$idx")?.optJSONArray("media") ?: return@forEachIndexed
+            var chosen: String? = null
+            // First pass: prefer unique widescreen bannerImage
+            for (i in 0 until arr.length()) {
+                val m = arr.optJSONObject(i) ?: continue
+                val banner = m.optString("bannerImage").takeIf { it.isNotBlank() && it != "null" }
+                if (banner != null && banner !in usedUrls) {
+                    chosen = banner
+                    break
+                }
+            }
+            // Second pass: allow unique extraLarge/large coverImage if no unique bannerImage found
+            if (chosen == null) {
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val coverObj = m.optJSONObject("coverImage")
+                    val cover = coverObj?.optString("extraLarge")?.takeIf { it.isNotBlank() && it != "null" }
+                        ?: coverObj?.optString("large")?.takeIf { it.isNotBlank() && it != "null" }
+                    if (cover != null && cover !in usedUrls) {
+                        chosen = cover
+                        break
+                    }
+                }
+            }
+            // Final fallback: any banner or cover from the top entry
+            if (chosen == null && arr.length() > 0) {
+                val first = arr.optJSONObject(0)
+                chosen = first?.optString("bannerImage")?.takeIf { it.isNotBlank() && it != "null" }
+                    ?: first?.optJSONObject("coverImage")?.optString("extraLarge")?.takeIf { it.isNotBlank() && it != "null" }
+            }
+            if (!chosen.isNullOrBlank()) {
+                usedUrls.add(chosen)
+                result[genre] = chosen
+            }
+        }
+        return result
+    }
+
+    suspend fun fetchAnimeByGenre(genre: String, page: Int = 1): List<MediaSummary> {
         val query = """
-            query(${"$"}genre: String) {
-              Page(page: 1, perPage: 24) {
+            query(${"$"}genre: String, ${"$"}page: Int) {
+              Page(page: ${"$"}page, perPage: 24) {
                 media(type: ANIME, genre: ${"$"}genre, sort: POPULARITY_DESC, isAdult: false) {
                   $mediaFields
                 }
               }
             }
         """.trimIndent()
-        val vars = JSONObject().put("genre", genre)
+        val vars = JSONObject()
+            .put("genre", genre)
+            .put("page", page.coerceAtLeast(1))
         val data = postGraphQl(query, vars) ?: return emptyList()
         return parseMediaArray(data.optJSONObject("Page")?.optJSONArray("media"))
     }

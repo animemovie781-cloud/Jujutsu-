@@ -18,7 +18,10 @@ import com.example.data.model.DiagnosticsResponse
 import com.example.data.model.DubOption
 import com.example.data.model.EpisodeMetadata
 import com.example.data.model.EpisodesResponse
+import com.example.data.model.GenreCardItem
+import com.example.data.model.GenreCatalogState
 import com.example.data.model.GenreSheetState
+import com.example.data.model.GenresGridState
 import com.example.data.model.HealthResponse
 import com.example.data.model.HomeFeed
 import com.example.data.model.MediaSummary
@@ -193,6 +196,15 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
 
     private val _genreSheetState = MutableStateFlow(GenreSheetState())
     val genreSheetState: StateFlow<GenreSheetState> = _genreSheetState.asStateFlow()
+
+    private val _genresGridState = MutableStateFlow(GenresGridState())
+    val genresGridState: StateFlow<GenresGridState> = _genresGridState.asStateFlow()
+
+    private val _genreCatalogState = MutableStateFlow(GenreCatalogState())
+    val genreCatalogState: StateFlow<GenreCatalogState> = _genreCatalogState.asStateFlow()
+
+    private var genresGridJob: Job? = null
+    private var genreCatalogJob: Job? = null
 
     private val _resolvingTitle = MutableStateFlow<String?>(null)
     val resolvingTitle: StateFlow<String?> = _resolvingTitle.asStateFlow()
@@ -477,6 +489,90 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
 
     fun dismissGenreSheet() {
         _genreSheetState.value = GenreSheetState()
+    }
+
+    fun loadGenresGrid(forceRefresh: Boolean = false) {
+        val mode = _catalogSourceMode.value
+        val existing = _genresGridState.value
+        if (!forceRefresh && existing.mode == mode && existing.genres.any { it.backdropUrl.isNotBlank() }) {
+            return
+        }
+        // Immediately render all 18 genre tiles so the screen opens with zero blank delay
+        val initialCards = repository.getGenreNamesForMode(mode).map { GenreCardItem(name = it) }
+        _genresGridState.value = GenresGridState(
+            isLoading = true,
+            mode = mode,
+            genres = if (existing.mode == mode && existing.genres.isNotEmpty()) existing.genres else initialCards
+        )
+        genresGridJob?.cancel()
+        genresGridJob = viewModelScope.launch {
+            val loaded = repository.getGenreCards(mode, forceRefresh)
+            _genresGridState.value = GenresGridState(
+                isLoading = false,
+                mode = mode,
+                genres = loaded.ifEmpty { initialCards }
+            )
+        }
+    }
+
+    fun openGenreCatalog(genre: String, forceRefresh: Boolean = false) {
+        val existing = _genreCatalogState.value
+        if (!forceRefresh && existing.genre == genre && existing.items.isNotEmpty()) {
+            return
+        }
+        genreCatalogJob?.cancel()
+        _genreCatalogState.value = GenreCatalogState(
+            genre = genre,
+            isLoading = true,
+            page = 1,
+            hasMore = true
+        )
+        genreCatalogJob = viewModelScope.launch {
+            when (val res = repository.discoverByGenre(genre, _catalogSourceMode.value, page = 1)) {
+                is ApiResult.Success -> _genreCatalogState.value = GenreCatalogState(
+                    genre = genre,
+                    isLoading = false,
+                    page = 1,
+                    hasMore = res.data.size >= 16,
+                    items = res.data,
+                    errorMessage = if (res.data.isEmpty()) "No titles found for $genre." else null
+                )
+                is ApiResult.Error -> _genreCatalogState.value = GenreCatalogState(
+                    genre = genre,
+                    isLoading = false,
+                    page = 1,
+                    hasMore = false,
+                    errorMessage = res.message
+                )
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun loadMoreGenreCatalog() {
+        val cur = _genreCatalogState.value
+        if (cur.genre.isBlank() || cur.isLoading || cur.isLoadingMore || !cur.hasMore) return
+        val nextPage = cur.page + 1
+        _genreCatalogState.update { it.copy(isLoadingMore = true) }
+        viewModelScope.launch {
+            when (val res = repository.discoverByGenre(cur.genre, _catalogSourceMode.value, page = nextPage)) {
+                is ApiResult.Success -> {
+                    val merged = (cur.items + res.data).distinctBy { it.subjectId }
+                    _genreCatalogState.update {
+                        it.copy(
+                            isLoadingMore = false,
+                            page = nextPage,
+                            hasMore = res.data.size >= 12 && merged.size > cur.items.size,
+                            items = merged
+                        )
+                    }
+                }
+                is ApiResult.Error -> _genreCatalogState.update {
+                    it.copy(isLoadingMore = false, hasMore = false)
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
     }
 
     fun cacheSummary(item: MediaSummary) {
