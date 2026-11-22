@@ -74,6 +74,7 @@ class MovieBoxRepository(
     private data class CacheEntry<T>(val data: T, val cachedAtMs: Long)
 
     private var homeCache: CacheEntry<HomeFeed>? = null
+    private val homeCacheByMode = ConcurrentHashMap<CatalogSourceMode, CacheEntry<HomeFeed>>()
     private val detailCache = ConcurrentHashMap<String, CacheEntry<DetailResponse>>()
     private val episodesCache = ConcurrentHashMap<String, CacheEntry<EpisodesResponse>>()
     private val richExtrasCache = ConcurrentHashMap<String, CacheEntry<RichMediaExtras>>()
@@ -179,6 +180,13 @@ class MovieBoxRepository(
         mode: CatalogSourceMode,
         forceRefresh: Boolean = false
     ): ApiResult<HomeFeed> {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && mode != CatalogSourceMode.MOVIEBOX) {
+            val cached = homeCacheByMode[mode]
+            if (cached != null && (now - cached.cachedAtMs) < homeTtlMs && cached.data.sections.isNotEmpty()) {
+                return ApiResult.Success(cached.data)
+            }
+        }
         val result = when (mode) {
             CatalogSourceMode.ANIME -> {
                 val aniFeed = runCatching { ZangetsuAniListService.fetchAnimeHome() }.getOrNull()
@@ -202,6 +210,9 @@ class MovieBoxRepository(
             CatalogSourceMode.MOVIEBOX -> getHomeFeed(forceRefresh)
         }
         if (result is ApiResult.Success) {
+            if (mode != CatalogSourceMode.MOVIEBOX) {
+                homeCacheByMode[mode] = CacheEntry(result.data, now)
+            }
             cacheSummaries(result.data.heroItems)
             result.data.sections.forEach { cacheSummaries(it.items) }
         }

@@ -336,9 +336,18 @@ data class MediaSummary(
     val alternateTitle: String? = null
 )
 
+enum class HomeSectionStyle {
+    STANDARD_POSTER,
+    TOP_RANKED,
+    WIDE_BACKDROP
+}
+
 data class HomeFeedSection(
     val title: String,
-    val items: List<MediaSummary>
+    val items: List<MediaSummary>,
+    val subtitle: String? = null,
+    val style: HomeSectionStyle = HomeSectionStyle.STANDARD_POSTER,
+    val genreFilter: String? = null
 )
 
 data class HomeFeed(

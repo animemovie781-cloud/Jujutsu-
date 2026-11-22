@@ -25,12 +25,14 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.LocalOffer
 import androidx.compose.material3.Button
@@ -77,6 +79,7 @@ import com.example.data.model.CatalogSourceMode
 import com.example.data.model.GenreSheetState
 import com.example.data.model.HomeFeed
 import com.example.data.model.HomeFeedSection
+import com.example.data.model.HomeSectionStyle
 import com.example.data.model.MediaSummary
 import com.example.data.model.ProviderCatalogState
 import com.example.data.model.ScheduleSheetState
@@ -88,6 +91,7 @@ import com.example.ui.components.PosterCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.ZangetsuSourcePickerSheet
 import com.example.ui.components.ZangetsuTopBar
+import com.example.ui.theme.CinemaGold
 import com.example.ui.theme.CinemaRed
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianCardBorder
@@ -113,6 +117,7 @@ fun HomeScreen(
     onOpenWatchlist: () -> Unit,
     onOpenDownloads: () -> Unit = onOpenWatchlist,
     onOpenGenres: () -> Unit = {},
+    onOpenGenreCatalog: (String) -> Unit = {},
     onOpenStreamingService: (StreamingServiceItem) -> Unit = { viewModel.openStreamingProvider(it) },
     onDockCollapsedChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier
@@ -166,7 +171,13 @@ fun HomeScreen(
                     onOpenGenres = onOpenGenres,
                     onOpenContinueWatching = onOpenContinueWatching,
                     onOpenStreamingService = onOpenStreamingService,
-                    onSeeAllSection = { section -> seeAllSection = section },
+                    onSeeAllSection = { section ->
+                        if (!section.genreFilter.isNullOrBlank()) {
+                            onOpenGenreCatalog(section.genreFilter)
+                        } else {
+                            seeAllSection = section
+                        }
+                    },
                     onDockCollapsedChanged = onDockCollapsedChanged
                 )
             }
@@ -485,27 +496,278 @@ private fun ZangetsuHomeFeedContent(
                 }
             }
 
-            // 6. Remaining Discovery Rails
+            // 6. Remaining Discovery Rails (Standard Poster, Top 10 Ranked, & Widescreen Spotlight)
             val remainingSections = if (feed.sections.size > 1) feed.sections.drop(1) else emptyList()
             items(remainingSections, key = { it.title }) { section ->
                 Spacer(modifier = Modifier.height(24.dp))
                 SectionHeader(
                     title = section.title,
+                    subtitle = section.subtitle,
                     actionLabel = "See All",
                     onActionClick = { onSeeAllSection(section) }
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(section.items, key = { "${section.title}_${it.subjectId}" }) { item ->
-                        PosterCard(
-                            item = item,
-                            onClick = { onOpenDetail(item) },
-                            modifier = Modifier.width(120.dp)
-                        )
+                when (section.style) {
+                    HomeSectionStyle.TOP_RANKED -> {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            itemsIndexed(
+                                items = section.items.take(10),
+                                key = { _, item -> "${section.title}_${item.subjectId}" }
+                            ) { index, item ->
+                                ZangetsuTopRankedCard(
+                                    rank = index + 1,
+                                    item = item,
+                                    onClick = { onOpenDetail(item) }
+                                )
+                            }
+                        }
                     }
+                    HomeSectionStyle.WIDE_BACKDROP -> {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(
+                                items = section.items,
+                                key = { "${section.title}_${it.subjectId}" }
+                            ) { item ->
+                                ZangetsuWideBackdropCard(
+                                    item = item,
+                                    onClick = { onOpenDetail(item) }
+                                )
+                            }
+                        }
+                    }
+                    HomeSectionStyle.STANDARD_POSTER -> {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(
+                                items = section.items,
+                                key = { "${section.title}_${it.subjectId}" }
+                            ) { item ->
+                                PosterCard(
+                                    item = item,
+                                    onClick = { onOpenDetail(item) },
+                                    modifier = Modifier.width(120.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZangetsuTopRankedCard(
+    rank: Int,
+    item: MediaSummary,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .width(148.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .testTag("top_ranked_card_${rank}_${item.subjectId}")
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(180.dp)
+        ) {
+            // Bold stylized rank number peeking from the left edge of the poster
+            Text(
+                text = rank.toString(),
+                style = MaterialTheme.typography.displayLarge.copy(
+                    fontSize = if (rank >= 10) 58.sp else 72.sp,
+                    lineHeight = if (rank >= 10) 58.sp else 72.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = (-3).sp,
+                    shadow = Shadow(
+                        color = CinemaRed.copy(alpha = 0.45f),
+                        blurRadius = 12f
+                    )
+                ),
+                color = if (rank <= 3) CinemaRed.copy(alpha = 0.92f) else Color.White.copy(alpha = 0.28f),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(bottom = 2.dp)
+            )
+
+            // Poster card offset to the right so the rank number sits cleanly beside it
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(116.dp)
+                    .height(174.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(ObsidianElevated)
+            ) {
+                AsyncImage(
+                    model = ImageRequest.Builder(LocalContext.current)
+                        .data(item.posterUrl)
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (item.rating.isNotBlank() && item.rating != "0" && item.rating != "0.0") {
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.74f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Star,
+                                contentDescription = "Rating",
+                                tint = CinemaGold,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = item.rating,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = TextPrimary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = item.title,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = TextPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(start = 32.dp)
+        )
+    }
+}
+
+@Composable
+private fun ZangetsuWideBackdropCard(
+    item: MediaSummary,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        color = ObsidianElevated,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(0.6.dp, Color.White.copy(alpha = 0.08f)),
+        modifier = Modifier
+            .width(236.dp)
+            .height(134.dp)
+            .testTag("wide_backdrop_card_${item.subjectId}")
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data(item.backdropUrl.ifBlank { item.posterUrl })
+                    .crossfade(true)
+                    .build(),
+                contentDescription = item.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Black.copy(alpha = 0.14f),
+                            0.45f to Color.Black.copy(alpha = 0.26f),
+                            1.0f to Color.Black.copy(alpha = 0.88f)
+                        )
+                    )
+            )
+
+            // Top-right gold rating badge or year pill
+            val hasRating = item.rating.isNotBlank() && item.rating != "0" && item.rating != "0.0"
+            if (hasRating || item.year.isNotBlank()) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        if (hasRating) {
+                            Icon(
+                                imageVector = Icons.Filled.Star,
+                                contentDescription = "Rating",
+                                tint = CinemaGold,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = item.rating,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White
+                            )
+                        } else {
+                            Text(
+                                text = item.year,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        lineHeight = 18.sp
+                    ),
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val metaText = buildList {
+                    item.genre.split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                        .take(2)
+                        .forEach { add(it) }
+                    if (item.year.isNotBlank()) add(item.year)
+                }.joinToString(" · ")
+                if (metaText.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = metaText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.76f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

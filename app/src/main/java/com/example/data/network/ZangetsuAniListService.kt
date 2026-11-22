@@ -7,23 +7,28 @@ import com.example.data.model.EpisodeMetadata
 import com.example.data.model.EpisodesResponse
 import com.example.data.model.HomeFeed
 import com.example.data.model.HomeFeedSection
+import com.example.data.model.HomeSectionStyle
 import com.example.data.model.MediaSummary
 import com.example.data.model.RelatedMediaItem
 import com.example.data.model.RichMediaExtras
 import com.example.data.model.SeasonInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Calendar
 import java.util.Locale
 
 /**
  * Zangetsu AniList GraphQL catalogue service (ported from Spyou/Zangetsu anilist_catalogue.dart):
- * Fetches real anime hero banners, recently released anime, trending, popular, top rated,
- * airing schedule, and genre discovery from https://graphql.anilist.co.
+ * Fetches real anime hero banners, recently released airing episodes, trending, current/upcoming
+ * seasons, top 10 ranked, top airing, all-time popular, top movies, most favorited, genre
+ * spotlights, airing schedule, and genre discovery from https://graphql.anilist.co.
  */
 object ZangetsuAniListService {
 
@@ -32,6 +37,7 @@ object ZangetsuAniListService {
 
     private val mediaFields = """
         id
+        isAdult
         format
         episodes
         averageScore
@@ -75,41 +81,242 @@ object ZangetsuAniListService {
         }.getOrNull()
     }
 
-    suspend fun fetchAnimeHome(): HomeFeed {
-        val query = """
-            query {
-              hero: Page(page: 1, perPage: 6) {
+    private data class SeasonSpec(
+        val apiEnum: String,
+        val year: Int,
+        val label: String
+    )
+
+    private fun resolveCurrentAndNextSeason(): Pair<SeasonSpec, SeasonSpec> {
+        val cal = Calendar.getInstance()
+        val year = cal.get(Calendar.YEAR)
+        val month = cal.get(Calendar.MONTH) // 0..11
+        return when (month) {
+            in 0..2 -> SeasonSpec("WINTER", year, "Winter $year") to
+                SeasonSpec("SPRING", year, "Spring $year")
+            in 3..5 -> SeasonSpec("SPRING", year, "Spring $year") to
+                SeasonSpec("SUMMER", year, "Summer $year")
+            in 6..8 -> SeasonSpec("SUMMER", year, "Summer $year") to
+                SeasonSpec("FALL", year, "Fall $year")
+            else -> SeasonSpec("FALL", year, "Fall $year") to
+                SeasonSpec("WINTER", year + 1, "Winter ${year + 1}")
+        }
+    }
+
+    private fun parseAiringSchedulesToSummaries(array: JSONArray?): List<MediaSummary> {
+        if (array == null) return emptyList()
+        val out = mutableListOf<MediaSummary>()
+        val seenIds = mutableSetOf<String>()
+        for (i in 0 until array.length()) {
+            val row = array.optJSONObject(i) ?: continue
+            val mediaObj = row.optJSONObject("media") ?: continue
+            if (mediaObj.optBoolean("isAdult", false)) continue
+            val parsed = parseMediaObject(mediaObj) ?: continue
+            if (!seenIds.add(parsed.subjectId)) continue
+            val airedEp = row.optInt("episode", 0)
+            val enriched = if (airedEp > 0 && (parsed.episodeCount == null || parsed.episodeCount < airedEp)) {
+                parsed.copy(episodeCount = airedEp)
+            } else {
+                parsed
+            }
+            out.add(enriched)
+            if (out.size >= 18) break
+        }
+        return out
+    }
+
+    suspend fun fetchAnimeHome(): HomeFeed = coroutineScope {
+        val (currentSeason, nextSeason) = resolveCurrentAndNextSeason()
+        val nowSec = (System.currentTimeMillis() / 1000L).toInt()
+
+        val batch1Query = """
+            query(${"$"}nowSec: Int) {
+              recentAired: Page(page: 1, perPage: 30) {
+                airingSchedules(airingAt_lesser: ${"$"}nowSec, notYetAired: false, sort: TIME_DESC) {
+                  episode
+                  media { $mediaFields }
+                }
+              }
+              trending: Page(page: 1, perPage: 18) {
                 media(type: ANIME, sort: TRENDING_DESC, isAdult: false) { $mediaFields }
               }
-              recent: Page(page: 1, perPage: 16) {
-                media(type: ANIME, status_in: [RELEASING, FINISHED], sort: [START_DATE_DESC, TRENDING_DESC], isAdult: false) { $mediaFields }
+              popularSeason: Page(page: 1, perPage: 18) {
+                media(type: ANIME, season: ${currentSeason.apiEnum}, seasonYear: ${currentSeason.year}, sort: POPULARITY_DESC, isAdult: false) { $mediaFields }
               }
-              trending: Page(page: 1, perPage: 16) {
-                media(type: ANIME, sort: TRENDING_DESC, isAdult: false) { $mediaFields }
+              upcomingSeason: Page(page: 1, perPage: 18) {
+                media(type: ANIME, season: ${nextSeason.apiEnum}, seasonYear: ${nextSeason.year}, sort: POPULARITY_DESC, isAdult: false) { $mediaFields }
               }
-              popular: Page(page: 1, perPage: 16) {
-                media(type: ANIME, sort: POPULARITY_DESC, isAdult: false) { $mediaFields }
-              }
-              topRated: Page(page: 1, perPage: 16) {
-                media(type: ANIME, sort: SCORE_DESC, isAdult: false) { $mediaFields }
+              topAiring: Page(page: 1, perPage: 18) {
+                media(type: ANIME, status: RELEASING, sort: [SCORE_DESC, POPULARITY_DESC], isAdult: false) { $mediaFields }
               }
             }
         """.trimIndent()
 
-        val data = postGraphQl(query) ?: return HomeFeed(emptyList(), emptyList())
-        val hero = parseMediaArray(data.optJSONObject("hero")?.optJSONArray("media"))
-        val recent = parseMediaArray(data.optJSONObject("recent")?.optJSONArray("media"))
-        val trending = parseMediaArray(data.optJSONObject("trending")?.optJSONArray("media"))
-        val popular = parseMediaArray(data.optJSONObject("popular")?.optJSONArray("media"))
-        val topRated = parseMediaArray(data.optJSONObject("topRated")?.optJSONArray("media"))
+        val batch2Query = """
+            query {
+              topRated: Page(page: 1, perPage: 18) {
+                media(type: ANIME, sort: SCORE_DESC, isAdult: false) { $mediaFields }
+              }
+              allTimePopular: Page(page: 1, perPage: 18) {
+                media(type: ANIME, sort: POPULARITY_DESC, isAdult: false) { $mediaFields }
+              }
+              topMovies: Page(page: 1, perPage: 18) {
+                media(type: ANIME, format: MOVIE, sort: [POPULARITY_DESC, SCORE_DESC], isAdult: false) { $mediaFields }
+              }
+              mostFavorited: Page(page: 1, perPage: 18) {
+                media(type: ANIME, sort: FAVOURITES_DESC, isAdult: false) { $mediaFields }
+              }
+              actionAnime: Page(page: 1, perPage: 16) {
+                media(type: ANIME, genre: "Action", sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false) { $mediaFields }
+              }
+              fantasyAnime: Page(page: 1, perPage: 16) {
+                media(type: ANIME, genre: "Fantasy", sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false) { $mediaFields }
+              }
+              romanceAnime: Page(page: 1, perPage: 16) {
+                media(type: ANIME, genre: "Romance", sort: [TRENDING_DESC, POPULARITY_DESC], isAdult: false) { $mediaFields }
+              }
+            }
+        """.trimIndent()
+
+        val batch1Def = async { postGraphQl(batch1Query, JSONObject().put("nowSec", nowSec)) }
+        val batch2Def = async { postGraphQl(batch2Query) }
+
+        val data1 = batch1Def.await()
+        val data2 = batch2Def.await()
+        if (data1 == null && data2 == null) {
+            return@coroutineScope HomeFeed(emptyList(), emptyList())
+        }
+
+        val recentAired = parseAiringSchedulesToSummaries(
+            data1?.optJSONObject("recentAired")?.optJSONArray("airingSchedules")
+        )
+        val trending = parseMediaArray(data1?.optJSONObject("trending")?.optJSONArray("media"))
+        val popularSeason = parseMediaArray(data1?.optJSONObject("popularSeason")?.optJSONArray("media"))
+        val upcomingSeason = parseMediaArray(data1?.optJSONObject("upcomingSeason")?.optJSONArray("media"))
+        val topAiring = parseMediaArray(data1?.optJSONObject("topAiring")?.optJSONArray("media"))
+
+        val topRated = parseMediaArray(data2?.optJSONObject("topRated")?.optJSONArray("media"))
+        val allTimePopular = parseMediaArray(data2?.optJSONObject("allTimePopular")?.optJSONArray("media"))
+        val topMovies = parseMediaArray(data2?.optJSONObject("topMovies")?.optJSONArray("media"))
+        val mostFavorited = parseMediaArray(data2?.optJSONObject("mostFavorited")?.optJSONArray("media"))
+        val actionAnime = parseMediaArray(data2?.optJSONObject("actionAnime")?.optJSONArray("media"))
+        val fantasyAnime = parseMediaArray(data2?.optJSONObject("fantasyAnime")?.optJSONArray("media"))
+        val romanceAnime = parseMediaArray(data2?.optJSONObject("romanceAnime")?.optJSONArray("media"))
+
+        val heroSource = trending.ifEmpty { popularSeason }.ifEmpty { allTimePopular }
+        val hero = heroSource.take(6)
+        val recentlyReleased = recentAired.ifEmpty { topAiring }.ifEmpty { trending }
 
         val sections = buildList {
-            if (recent.isNotEmpty()) add(HomeFeedSection("Recently released", recent))
-            if (trending.isNotEmpty()) add(HomeFeedSection("Trending Anime", trending))
-            if (popular.isNotEmpty()) add(HomeFeedSection("Popular Anime", popular))
-            if (topRated.isNotEmpty()) add(HomeFeedSection("Top Rated", topRated))
+            if (recentlyReleased.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Recently released",
+                        items = recentlyReleased
+                    )
+                )
+            }
+            if (trending.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Trending Now",
+                        items = trending
+                    )
+                )
+            }
+            if (popularSeason.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Popular This Season",
+                        items = popularSeason,
+                        subtitle = currentSeason.label
+                    )
+                )
+            }
+            if (topRated.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Top 10 Anime",
+                        items = topRated,
+                        subtitle = "Highest rated on AniList",
+                        style = HomeSectionStyle.TOP_RANKED
+                    )
+                )
+            }
+            if (topAiring.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Top Airing",
+                        items = topAiring,
+                        subtitle = "Currently broadcasting"
+                    )
+                )
+            }
+            if (upcomingSeason.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Upcoming Next Season",
+                        items = upcomingSeason,
+                        subtitle = nextSeason.label,
+                        style = HomeSectionStyle.WIDE_BACKDROP
+                    )
+                )
+            }
+            if (allTimePopular.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "All-Time Popular",
+                        items = allTimePopular
+                    )
+                )
+            }
+            if (topMovies.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Top Anime Movies",
+                        items = topMovies,
+                        subtitle = "Feature films",
+                        style = HomeSectionStyle.WIDE_BACKDROP
+                    )
+                )
+            }
+            if (mostFavorited.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Most Favorited",
+                        items = mostFavorited
+                    )
+                )
+            }
+            if (actionAnime.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Action Spotlight",
+                        items = actionAnime,
+                        genreFilter = "Action"
+                    )
+                )
+            }
+            if (fantasyAnime.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Fantasy Worlds",
+                        items = fantasyAnime,
+                        genreFilter = "Fantasy"
+                    )
+                )
+            }
+            if (romanceAnime.isNotEmpty()) {
+                add(
+                    HomeFeedSection(
+                        title = "Romance & Drama",
+                        items = romanceAnime,
+                        genreFilter = "Romance"
+                    )
+                )
+            }
         }
-        return HomeFeed(heroItems = hero, sections = sections)
+        HomeFeed(heroItems = hero, sections = sections)
     }
 
     suspend fun fetchAiringSchedule(): List<AiringScheduleItem> {

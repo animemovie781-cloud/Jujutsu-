@@ -238,6 +238,7 @@ fun CineStreamRoot(
                             onOpenWatchlist = { navigateTab(Routes.WATCHLIST) },
                             onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) },
                             onOpenGenres = { navController.navigate(Routes.GENRES) },
+                            onOpenGenreCatalog = { genre -> navController.navigate(Routes.genreCatalog(genre)) },
                             onOpenStreamingService = { service ->
                                 viewModel.openStreamingProvider(service)
                                 navController.navigate(Routes.streamingProvider(service.providerId))
