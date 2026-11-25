@@ -199,8 +199,12 @@ fun PlayerScreen(
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
     val settings by viewModel.appSettings.collectAsStateWithLifecycle()
 
+    var playerInitializedForEntry by remember(subjectId, season, episode) { mutableStateOf(false) }
+
     LaunchedEffect(subjectId, season, episode) {
+        playerInitializedForEntry = false
         viewModel.openPlayer(subjectId = subjectId, season = season, episode = episode)
+        playerInitializedForEntry = true
     }
 
     var isFullscreen by remember { mutableStateOf(true) }
@@ -288,10 +292,53 @@ fun PlayerScreen(
             }
     }
 
-    // Track if we already loaded a source so quality swaps retain live position
+    // Track which episode is currently loaded in ExoPlayer so only same-episode swaps
+    // (quality, dub, subtitle) retain live playback position, while episode changes reset cleanly.
     var hasLoadedAnySource by remember { mutableStateOf(false) }
+    var loadedEpisodeKey by remember { mutableStateOf<String?>(null) }
     var lastLoadedUrl by remember { mutableStateOf<String?>(null) }
     var lastLoadedSubUri by remember { mutableStateOf<Uri?>(null) }
+
+    val activeEpisodeKey = "${playerState.rootSubjectId}_S${playerState.season}_E${playerState.episode}"
+
+    val switchToEpisode: (Int, Int) -> Unit = { targetSeason, targetEpisode ->
+        val curLoadedKey = loadedEpisodeKey
+        val curState = viewModel.playerState.value
+        val curStateKey = "${curState.rootSubjectId}_S${curState.season}_E${curState.episode}"
+        if (curLoadedKey != null && curLoadedKey == curStateKey && exoPlayer.currentPosition > 0L) {
+            viewModel.persistPlaybackProgress(
+                positionMs = exoPlayer.currentPosition,
+                durationMs = exoPlayer.duration.coerceAtLeast(0L),
+                expectedEpisodeKey = curLoadedKey
+            )
+        }
+        exoPlayer.stop()
+        exoPlayer.clearMediaItems()
+        hasLoadedAnySource = false
+        loadedEpisodeKey = null
+        lastLoadedUrl = null
+        lastLoadedSubUri = null
+        currentPosMs = 0L
+        durationMs = 0L
+        isScrubbing = false
+        playbackErrorText = null
+        viewModel.switchEpisode(targetSeason, targetEpisode)
+    }
+
+    LaunchedEffect(activeEpisodeKey) {
+        if (loadedEpisodeKey != null && loadedEpisodeKey != activeEpisodeKey) {
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            hasLoadedAnySource = false
+            loadedEpisodeKey = null
+            lastLoadedUrl = null
+            lastLoadedSubUri = null
+            currentPosMs = 0L
+            durationMs = 0L
+            isScrubbing = false
+            playbackErrorText = null
+        }
+    }
 
     // Manage system bars & orientation for fullscreen cinema playback
     LaunchedEffect(isFullscreen) {
@@ -311,8 +358,9 @@ fun PlayerScreen(
         onDispose {
             val pos = exoPlayer.currentPosition
             val dur = exoPlayer.duration
-            if (pos > 0L) {
-                viewModel.persistPlaybackProgress(pos, dur)
+            val curLoadedKey = loadedEpisodeKey
+            if (curLoadedKey != null && pos > 0L) {
+                viewModel.persistPlaybackProgress(pos, dur, expectedEpisodeKey = curLoadedKey)
             }
             exoPlayer.release()
             activity?.let { act ->
@@ -333,8 +381,9 @@ fun PlayerScreen(
                     exoPlayer.pause()
                     val pos = exoPlayer.currentPosition
                     val dur = exoPlayer.duration
-                    if (pos > 0L) {
-                        viewModel.persistPlaybackProgress(pos, dur)
+                    val curLoadedKey = loadedEpisodeKey
+                    if (curLoadedKey != null && pos > 0L) {
+                        viewModel.persistPlaybackProgress(pos, dur, expectedEpisodeKey = curLoadedKey)
                     }
                 }
             }
@@ -357,9 +406,23 @@ fun PlayerScreen(
                     playbackErrorText = null
                 } else if (playbackState == Player.STATE_ENDED) {
                     val s = viewModel.playerState.value
-                    viewModel.persistPlaybackProgress(exoPlayer.duration.coerceAtLeast(0L), exoPlayer.duration.coerceAtLeast(0L))
-                    if (s.isSeries && settings.autoPlayNextEpisode && s.episode < s.totalEpisodesInSeason) {
-                        viewModel.switchEpisode(s.season, s.episode + 1)
+                    val curLoadedKey = loadedEpisodeKey
+                    val stateKey = "${s.rootSubjectId}_S${s.season}_E${s.episode}"
+                    if (curLoadedKey != null && curLoadedKey == stateKey) {
+                        val endedDur = exoPlayer.duration.coerceAtLeast(0L)
+                        viewModel.persistPlaybackProgress(endedDur, endedDur, expectedEpisodeKey = curLoadedKey)
+                        if (s.isSeries && settings.autoPlayNextEpisode && s.episode < s.totalEpisodesInSeason) {
+                            exoPlayer.stop()
+                            exoPlayer.clearMediaItems()
+                            hasLoadedAnySource = false
+                            loadedEpisodeKey = null
+                            lastLoadedUrl = null
+                            lastLoadedSubUri = null
+                            currentPosMs = 0L
+                            durationMs = 0L
+                            isScrubbing = false
+                            viewModel.switchEpisode(s.season, s.episode + 1)
+                        }
                     }
                 }
             }
@@ -440,22 +503,25 @@ fun PlayerScreen(
      * 4. Restore playback position.
      * 5. Resume playback if previously playing.
      */
-    LaunchedEffect(playerState.selectedStream, playerState.preparedSubtitleUri) {
+    LaunchedEffect(playerInitializedForEntry, playerState.selectedStream, playerState.preparedSubtitleUri, activeEpisodeKey) {
+        if (!playerInitializedForEntry) return@LaunchedEffect
         val stream = playerState.selectedStream ?: return@LaunchedEffect
         val streamUrl = stream.url ?: return@LaunchedEffect
         val subUri = playerState.preparedSubtitleUri
 
-        if (streamUrl == lastLoadedUrl && subUri == lastLoadedSubUri) {
+        if (loadedEpisodeKey == activeEpisodeKey && streamUrl == lastLoadedUrl && subUri == lastLoadedSubUri) {
             return@LaunchedEffect
         }
 
-        // Step 1: Save current playback position & play state
-        val savedPos = if (hasLoadedAnySource && exoPlayer.currentPosition > 0L) {
+        // Step 1: Only preserve live ExoPlayer position for same-episode swaps (quality/dub/subtitle).
+        // When switching to a new episode, always use that episode's own resumePositionMs (0 for unwatched).
+        val isSameEpisodeSwap = hasLoadedAnySource && loadedEpisodeKey == activeEpisodeKey
+        val savedPos = if (isSameEpisodeSwap && exoPlayer.currentPosition > 0L) {
             exoPlayer.currentPosition
         } else {
             playerState.resumePositionMs
         }
-        val wasPlaying = if (hasLoadedAnySource) exoPlayer.playWhenReady else true
+        val wasPlaying = if (isSameEpisodeSwap) exoPlayer.playWhenReady else true
 
         // Step 2: Release/clear previous media source safely
         exoPlayer.stop()
@@ -520,12 +586,15 @@ fun PlayerScreen(
         val mediaSource = mediaSourceFactory.createMediaSource(mediaItemBuilder.build())
 
         // Step 4 & 5: Load source, restore position, and resume if previously playing
-        exoPlayer.setMediaSource(mediaSource, savedPos.coerceAtLeast(0L))
+        val startPosition = savedPos.coerceAtLeast(0L)
+        exoPlayer.setMediaSource(mediaSource, startPosition)
         exoPlayer.prepare()
         exoPlayer.setPlaybackSpeed(playerState.playbackSpeed)
         exoPlayer.playWhenReady = wasPlaying
 
+        currentPosMs = startPosition
         hasLoadedAnySource = true
+        loadedEpisodeKey = activeEpisodeKey
         lastLoadedUrl = streamUrl
         lastLoadedSubUri = subUri
     }
@@ -534,16 +603,28 @@ fun PlayerScreen(
         exoPlayer.setPlaybackSpeed(playerState.playbackSpeed)
     }
 
-    // Periodic progress ticker & Room persistence
+    // Periodic progress ticker & Room persistence (strictly scoped to the currently loaded episode)
     LaunchedEffect(exoPlayer) {
         var tickCount = 0
         while (true) {
-            if (!isScrubbing && exoPlayer.playbackState == Player.STATE_READY) {
+            val curLoadedKey = loadedEpisodeKey
+            val curState = viewModel.playerState.value
+            val curStateKey = "${curState.rootSubjectId}_S${curState.season}_E${curState.episode}"
+            if (!isScrubbing &&
+                curLoadedKey != null &&
+                curLoadedKey == curStateKey &&
+                !curState.isLoadingStreams &&
+                exoPlayer.playbackState == Player.STATE_READY
+            ) {
                 currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                 durationMs = exoPlayer.duration.coerceAtLeast(0L)
                 tickCount++
                 if (tickCount % 3 == 0 && currentPosMs > 0L) {
-                    viewModel.persistPlaybackProgress(currentPosMs, durationMs)
+                    viewModel.persistPlaybackProgress(
+                        positionMs = currentPosMs,
+                        durationMs = durationMs,
+                        expectedEpisodeKey = curLoadedKey
+                    )
                 }
             }
             delay(500)
@@ -800,7 +881,7 @@ fun PlayerScreen(
                 ) {
                     if (playerState.isSeries && playerState.episode > 1) {
                         IconButton(
-                            onClick = { viewModel.switchEpisode(playerState.season, playerState.episode - 1) },
+                            onClick = { switchToEpisode(playerState.season, playerState.episode - 1) },
                             modifier = Modifier.size(48.dp)
                         ) {
                             Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous Episode", tint = Color.White, modifier = Modifier.size(32.dp))
@@ -843,7 +924,7 @@ fun PlayerScreen(
                     }
                     if (playerState.isSeries && playerState.episode < playerState.totalEpisodesInSeason) {
                         IconButton(
-                            onClick = { viewModel.switchEpisode(playerState.season, playerState.episode + 1) },
+                            onClick = { switchToEpisode(playerState.season, playerState.episode + 1) },
                             modifier = Modifier.size(48.dp)
                         ) {
                             Icon(Icons.Filled.SkipNext, contentDescription = "Next Episode", tint = Color.White, modifier = Modifier.size(32.dp))

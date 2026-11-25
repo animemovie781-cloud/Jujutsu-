@@ -1134,6 +1134,42 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
         startPositionOverrideMs: Long? = null
     ) {
         streamJob?.cancel()
+        subtitleJob?.cancel()
+
+        // Synchronously reset stream/subtitle/position state before any suspend calls so
+        // PlayerScreen can never briefly reload or carry over the previous episode's position.
+        val prev = _playerState.value
+        val sameRoot = prev.rootSubjectId == subjectId
+        val initialIsSeries = if (sameRoot) prev.isSeries else (season > 0 || episode > 0)
+        val initialSe = if (initialIsSeries) season.coerceAtLeast(1) else 0
+        val initialEp = if (initialIsSeries) episode.coerceAtLeast(1) else 0
+        _playerState.value = PlayerUiState(
+            rootSubjectId = subjectId,
+            activeStreamSubjectId = if (sameRoot) prev.activeStreamSubjectId else subjectId,
+            title = if (sameRoot) prev.title else "",
+            posterUrl = if (sameRoot) prev.posterUrl else "",
+            isSeries = initialIsSeries,
+            season = initialSe,
+            episode = initialEp,
+            detailPath = if (sameRoot) prev.detailPath else null,
+            totalEpisodesInSeason = if (sameRoot) prev.seasonEpisodeCounts[initialSe] ?: prev.totalEpisodesInSeason else 0,
+            availableSeasons = if (sameRoot) prev.availableSeasons else emptyList(),
+            seasonEpisodeCounts = if (sameRoot) prev.seasonEpisodeCounts else emptyMap(),
+            availableDubs = if (sameRoot) prev.availableDubs else emptyList(),
+            isLoadingStreams = true,
+            streamError = null,
+            streams = emptyList(),
+            selectedStream = null,
+            captions = emptyList(),
+            selectedCaption = null,
+            preparedSubtitleUri = null,
+            preparedSubtitleIsVtt = false,
+            subtitleErrorMessage = null,
+            subtitleDelayMs = appSettings.value.subtitleDelayMs,
+            playbackSpeed = prev.playbackSpeed,
+            resumePositionMs = startPositionOverrideMs ?: 0L
+        )
+
         streamJob = viewModelScope.launch {
             val settings = appSettings.value
             val currentDetailState = _detailState.value
@@ -1184,7 +1220,12 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
             val epCount = seasonMap[resolvedSe] ?: 0
 
             val history = repository.getHistoryForEpisode(subjectId, resolvedSe, resolvedEp, isSeries)
-            val startPos = startPositionOverrideMs ?: history?.positionMs ?: 0L
+            val isAlreadyFinished = history != null &&
+                history.durationMs > 0L &&
+                (history.positionMs >= (history.durationMs * 0.95).toLong() ||
+                    (history.durationMs - history.positionMs) <= 10_000L)
+            val startPos = startPositionOverrideMs
+                ?: if (isAlreadyFinished) 0L else (history?.positionMs ?: 0L)
 
             _playerState.value = PlayerUiState(
                 rootSubjectId = subjectId,
@@ -1537,9 +1578,16 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
         _playerState.update { it.copy(playbackSpeed = speed) }
     }
 
-    fun persistPlaybackProgress(positionMs: Long, durationMs: Long) {
+    fun persistPlaybackProgress(
+        positionMs: Long,
+        durationMs: Long,
+        expectedEpisodeKey: String? = null
+    ) {
         val state = _playerState.value
         if (state.rootSubjectId.isBlank()) return
+        if (state.isLoadingStreams || state.selectedStream == null) return
+        val stateKey = "${state.rootSubjectId}_S${state.season}_E${state.episode}"
+        if (expectedEpisodeKey != null && expectedEpisodeKey != stateKey) return
         viewModelScope.launch {
             repository.savePlaybackProgress(
                 subjectId = state.rootSubjectId,
