@@ -333,7 +333,9 @@ data class MediaSummary(
     val detailPath: String? = null,
     val description: String = "",
     val episodeCount: Int? = null,
-    val alternateTitle: String? = null
+    val alternateTitle: String? = null,
+    val country: String = "",
+    val languageBadge: String = ""
 )
 
 enum class HomeSectionStyle {

@@ -11,6 +11,8 @@ import com.example.data.model.EpisodesResponse
 import com.example.data.model.HealthResponse
 import com.example.data.model.HomeFeed
 import com.example.data.model.HomeFeedSection
+import com.example.data.model.LanguageCatalogCategory
+import com.example.data.model.LanguageCatalogSort
 import com.example.data.model.MediaSummary
 import com.example.data.model.NormalizedStreamSource
 import com.example.data.model.SeasonInfo
@@ -18,6 +20,8 @@ import com.example.data.model.SeasonResolution
 import com.example.data.model.StreamSource
 import com.example.data.model.VlcSourcesResponse
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -592,6 +596,12 @@ class MovieBoxNativeResolver(context: Context) {
                 .takeUnless { it == "null" }
                 .orEmpty()
 
+            val countryName = obj.optString("countryName")
+                .ifBlank { obj.optString("country") }
+                .takeUnless { it == "null" }
+                .orEmpty()
+            val langBadge = extractLanguageBadgeFromObject(obj, title)
+
             out.add(
                 MediaSummary(
                     subjectId = sid,
@@ -605,11 +615,170 @@ class MovieBoxNativeResolver(context: Context) {
                     detailPath = obj.optString("detailPath")
                         .ifBlank { obj.optString("detail_path") }
                         .takeIf { it.isNotBlank() && it != "null" },
-                    description = obj.optString("description").takeUnless { it == "null" }.orEmpty()
+                    description = obj.optString("description").takeUnless { it == "null" }.orEmpty(),
+                    country = countryName,
+                    languageBadge = langBadge
                 )
             )
         }
         return out.distinctBy { it.subjectId }
+    }
+
+    private fun extractLanguageBadgeFromObject(obj: JSONObject, title: String): String {
+        val explicit = obj.optString("lanName")
+            .ifBlank { obj.optString("langName") }
+            .ifBlank { obj.optString("dub") }
+            .ifBlank { obj.optString("language") }
+            .takeUnless { it.isBlank() || it == "null" }
+            ?.trim()
+        if (!explicit.isNullOrBlank()) return explicit
+        val bracketMatch = Regex("""\[([A-Za-z\s-]+)\]""").find(title)?.groupValues?.getOrNull(1)?.trim()
+        if (!bracketMatch.isNullOrBlank() && bracketMatch.length <= 16) return bracketMatch
+        return ""
+    }
+
+    /**
+     * Fetches MovieBox titles strictly filtered by language (e.g. Hindi, Tamil, Telugu, English,
+     * Japanese, Malayalam, Bengali, Kannada, Spanish, French) and category (Anime / Movie / TV/Series),
+     * plus optional Genre, Country, Year, and Sort filters using MovieBox's real signed
+     * `/wefeed-mobile-bff/subject-api/list` endpoint (and `/wefeed-h5-bff/web/filter` fallback)
+     * with `classify = "<Language> dub"` and `genre = "Anime"`.
+     */
+    suspend fun filterByLanguageNative(
+        language: String,
+        category: LanguageCatalogCategory,
+        genre: String = "All",
+        country: String = "All",
+        year: String = "All",
+        sort: LanguageCatalogSort = LanguageCatalogSort.HOTTEST,
+        page: Int = 1,
+        perPage: Int = 24
+    ): List<MediaSummary> = withContext(Dispatchers.IO) {
+        val cleanLang = language.trim().ifBlank { "Hindi" }
+        val langLower = cleanLang.lowercase()
+        val isJapanese = langLower == "japanese" || langLower == "jp" || langLower == "ja"
+
+        val isSubGenreInAnime = category == LanguageCatalogCategory.ANIME &&
+            genre != "All" &&
+            !genre.equals("Anime", ignoreCase = true) &&
+            !genre.equals("Animation", ignoreCase = true)
+        val isYearRangeFilter = year == "2015–2017" || year == "Older"
+        val effectivePerPage = if (isSubGenreInAnime || isYearRangeFilter) maxOf(perPage, 48) else perPage
+
+        val apiGenre = when (category) {
+            LanguageCatalogCategory.ANIME -> {
+                if (genre.equals("Animation", ignoreCase = true)) "Animation" else "Anime"
+            }
+            LanguageCatalogCategory.MOVIE,
+            LanguageCatalogCategory.TV_SERIES -> {
+                if (genre == "All") "" else genre
+            }
+        }
+
+        val apiCountry = when {
+            country != "All" -> country
+            isJapanese -> "Japan"
+            else -> ""
+        }
+
+        val apiYear = if (year != "All" && year.all { it.isDigit() }) year else ""
+        val apiSort = sort.apiValue.ifBlank { "Popular" }
+        val apiClassify = if (isJapanese) "" else "$cleanLang dub"
+
+        fun buildFilterPayload(
+            sortOverride: String = apiSort,
+            classifyOverride: String = apiClassify,
+            genreOverride: String = apiGenre
+        ): String = JSONObject().apply {
+            put("channelId", category.channelId)
+            put("page", page)
+            put("perPage", effectivePerPage)
+            put("sort", sortOverride)
+            if (classifyOverride.isNotBlank()) put("classify", classifyOverride)
+            if (genreOverride.isNotBlank()) put("genre", genreOverride)
+            if (apiCountry.isNotBlank()) put("country", apiCountry)
+            if (apiYear.isNotBlank()) put("year", apiYear)
+        }.toString()
+
+        fun queryOfficialAndH5(payload: String): List<MediaSummary> {
+            val mobileResp = runCatching {
+                makeOfficialRequest(
+                    method = "POST",
+                    endpoint = "/wefeed-mobile-bff/subject-api/list",
+                    bodyString = payload
+                )
+            }.getOrNull()
+            val mobileItems = parseSearchItemsFromJson(mobileResp)
+            if (mobileItems.isNotEmpty()) return mobileItems
+
+            val h5Resp = runCatching {
+                makeH5PostRequest("/wefeed-h5-bff/web/filter", payload)
+            }.getOrNull()
+            return parseSearchItemsFromJson(h5Resp)
+        }
+
+        // 1. Primary request using exact MovieBox filter contract (`classify = "<Lang> dub"`)
+        var rawItems = queryOfficialAndH5(buildFilterPayload())
+
+        // 2. If chosen sort (e.g. Popular/Rating) returns empty for a rare filter combo, retry with Latest
+        if (rawItems.isEmpty() && apiSort != "Latest") {
+            rawItems = queryOfficialAndH5(buildFilterPayload(sortOverride = "Latest"))
+        }
+
+        // 3. For Anime tab where some western/Chinese animated Hindi dubs are tagged only under "Animation",
+        //    blend in Animation results if Anime came back sparse on page 1
+        if (category == LanguageCatalogCategory.ANIME &&
+            genre == "All" &&
+            rawItems.size < 6
+        ) {
+            val animItems = queryOfficialAndH5(
+                buildFilterPayload(sortOverride = "Latest", genreOverride = "Animation")
+            )
+            rawItems = (rawItems + animItems).distinctBy { it.subjectId }
+        }
+
+        val knownForeignDubTags = listOf(
+            "hindi", "english", "tamil", "telugu", "malayalam", "bengali", "kannada",
+            "spanish", "french", "version française", "indonesian", "arabic", "russian",
+            "portuguese", "german", "italian", "korean", "turkish", "thai", "vietnamese",
+            "filipino", "tagalog", "urdu", "punjabi", "marathi"
+        )
+
+        val filtered = rawItems.filter { item ->
+            // For Japanese original audio, strip items explicitly dubbed in another language
+            if (isJapanese) {
+                val tLower = item.title.lowercase()
+                val brackets = Regex("""[\[\(]([^\]\)]+)[\]\)]""")
+                    .findAll(tLower)
+                    .map { it.groupValues[1].trim() }
+                    .toList()
+                val isForeignDub = brackets.any { b ->
+                    knownForeignDubTags.any { tag -> b.contains(tag) }
+                }
+                if (isForeignDub) return@filter false
+            }
+
+            // Client-side sub-genre check when user chose a specific genre inside Anime tab
+            if (isSubGenreInAnime) {
+                if (!item.genre.contains(genre, ignoreCase = true)) return@filter false
+            }
+
+            // Client-side year range check for "2015–2017" / "Older"
+            if (isYearRangeFilter) {
+                val yr = item.year.toIntOrNull()
+                val yearOk = when (year) {
+                    "2015–2017" -> yr != null && yr in 2015..2017
+                    "Older" -> yr != null && yr < 2015
+                    else -> true
+                }
+                if (!yearOk) return@filter false
+            }
+            true
+        }.distinctBy { it.subjectId }
+
+        filtered.map { item ->
+            item.copy(languageBadge = cleanLang)
+        }
     }
 
     suspend fun getDetailNative(subjectId: String): DetailResponse? = withContext(Dispatchers.IO) {
@@ -1071,6 +1240,12 @@ class MovieBoxNativeResolver(context: Context) {
                 .takeUnless { it == "null" }
                 .orEmpty()
 
+            val countryName = obj.optString("countryName")
+                .ifBlank { obj.optString("country") }
+                .takeUnless { it == "null" }
+                .orEmpty()
+            val langBadge = extractLanguageBadgeFromObject(obj, title)
+
             out.add(
                 MediaSummary(
                     subjectId = sid,
@@ -1084,7 +1259,9 @@ class MovieBoxNativeResolver(context: Context) {
                     detailPath = obj.optString("detailPath")
                         .ifBlank { obj.optString("detail_path") }
                         .takeIf { it.isNotBlank() && it != "null" },
-                    description = obj.optString("description").takeUnless { it == "null" }.orEmpty()
+                    description = obj.optString("description").takeUnless { it == "null" }.orEmpty(),
+                    country = countryName,
+                    languageBadge = langBadge
                 )
             )
         }
@@ -1235,8 +1412,9 @@ class MovieBoxNativeResolver(context: Context) {
             put("sp_code", "404")
         }.toString()
 
+        val jsonMediaType = contentType.toMediaTypeOrNull()
         val reqBody = if (method == "POST" || method == "PUT") {
-            bodyBytes.toRequestBody(null)
+            bodyBytes.toRequestBody(jsonMediaType)
         } else null
 
         val builder = Request.Builder()

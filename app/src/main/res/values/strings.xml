@@ -19,4 +19,9 @@
     <string name="error_timeout">Server took too long to respond. Tap retry.</string>
     <string name="error_empty_search">No matching titles found.</string>
     <string name="error_no_streams">No playable stream sources returned for this title.</string>
+    <string name="filter_genre">Genre</string>
+    <string name="filter_country">Country</string>
+    <string name="filter_year">Year</string>
+    <string name="filter_language_and_sort">Language &amp; Sort</string>
+    <string name="action_reset_filters">Reset Filters</string>
 </resources>

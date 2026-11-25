@@ -61,6 +61,7 @@ import com.example.ui.screens.DownloadsScreen
 import com.example.ui.screens.GenreCatalogScreen
 import com.example.ui.screens.GenresScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.LanguageCatalogScreen
 import com.example.ui.screens.MoviesScreen
 import com.example.ui.screens.PlayerScreen
 import com.example.ui.screens.ProfileScreen
@@ -92,12 +93,14 @@ object Routes {
     const val STREAMING_PROVIDER = "streaming_provider/{providerId}"
     const val GENRES = "genres"
     const val GENRE_CATALOG = "genre_catalog/{genre}"
+    const val LANGUAGE_CATALOG = "language_catalog/{language}"
     const val SETTINGS = "settings"
 
     fun detail(subjectId: String) = "detail/$subjectId"
     fun downloadDetail(rootSubjectId: String) = "download_detail/${Uri.encode(rootSubjectId)}"
     fun streamingProvider(providerId: Int) = "streaming_provider/$providerId"
     fun genreCatalog(genre: String) = "genre_catalog/${Uri.encode(genre)}"
+    fun languageCatalog(language: String) = "language_catalog/${Uri.encode(language)}"
     fun player(subjectId: String, se: Int = 0, ep: Int = 0) = "player/$subjectId?se=$se&ep=$ep"
 }
 
@@ -239,6 +242,7 @@ fun CineStreamRoot(
                             onOpenDownloads = { navController.navigate(Routes.DOWNLOADS) },
                             onOpenGenres = { navController.navigate(Routes.GENRES) },
                             onOpenGenreCatalog = { genre -> navController.navigate(Routes.genreCatalog(genre)) },
+                            onOpenLanguageCatalog = { language -> navController.navigate(Routes.languageCatalog(language)) },
                             onOpenStreamingService = { service ->
                                 viewModel.openStreamingProvider(service)
                                 navController.navigate(Routes.streamingProvider(service.providerId))
@@ -401,6 +405,20 @@ fun CineStreamRoot(
                         val genre = Uri.decode(entry.arguments?.getString("genre").orEmpty())
                         GenreCatalogScreen(
                             genre = genre,
+                            viewModel = viewModel,
+                            onBack = { navController.popBackStack() },
+                            onOpenDetail = { id -> navController.navigate(Routes.detail(id)) }
+                        )
+                    }
+
+                    composable(
+                        route = Routes.LANGUAGE_CATALOG,
+                        arguments = listOf(navArgument("language") { type = NavType.StringType })
+                    ) { entry ->
+                        val language = Uri.decode(entry.arguments?.getString("language").orEmpty())
+                            .ifBlank { "Hindi" }
+                        LanguageCatalogScreen(
+                            language = language,
                             viewModel = viewModel,
                             onBack = { navController.popBackStack() },
                             onOpenDetail = { id -> navController.navigate(Routes.detail(id)) }

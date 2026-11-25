@@ -18,6 +18,8 @@ import com.example.data.model.EpisodesResponse
 import com.example.data.model.GenreCardItem
 import com.example.data.model.HealthResponse
 import com.example.data.model.HomeFeed
+import com.example.data.model.LanguageCatalogCategory
+import com.example.data.model.LanguageCatalogSort
 import com.example.data.model.MediaSummary
 import com.example.data.model.ProviderMediaFilter
 import com.example.data.model.ProviderSortOption
@@ -277,6 +279,34 @@ class MovieBoxRepository(
                     tmdb.ifEmpty { ZangetsuAniListService.fetchAnimeByGenre(genre, page) }
                 }
             }
+            cacheSummaries(list)
+            ApiResult.Success(list)
+        } catch (t: Throwable) {
+            mapException(t)
+        }
+    }
+
+    suspend fun discoverByLanguage(
+        language: String,
+        category: LanguageCatalogCategory,
+        genre: String = "All",
+        country: String = "All",
+        year: String = "All",
+        sort: LanguageCatalogSort = LanguageCatalogSort.HOTTEST,
+        page: Int = 1,
+        perPage: Int = 24
+    ): ApiResult<List<MediaSummary>> {
+        return try {
+            val list = nativeResolver.filterByLanguageNative(
+                language = language,
+                category = category,
+                genre = genre,
+                country = country,
+                year = year,
+                sort = sort,
+                page = page,
+                perPage = perPage
+            )
             cacheSummaries(list)
             ApiResult.Success(list)
         } catch (t: Throwable) {

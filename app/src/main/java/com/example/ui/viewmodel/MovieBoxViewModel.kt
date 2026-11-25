@@ -24,6 +24,9 @@ import com.example.data.model.GenreSheetState
 import com.example.data.model.GenresGridState
 import com.example.data.model.HealthResponse
 import com.example.data.model.HomeFeed
+import com.example.data.model.LanguageCatalogCategory
+import com.example.data.model.LanguageCatalogSort
+import com.example.data.model.LanguageCatalogState
 import com.example.data.model.MediaSummary
 import com.example.data.model.NormalizedStreamSource
 import com.example.data.model.ProviderCatalogState
@@ -203,8 +206,12 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
     private val _genreCatalogState = MutableStateFlow(GenreCatalogState())
     val genreCatalogState: StateFlow<GenreCatalogState> = _genreCatalogState.asStateFlow()
 
+    private val _languageCatalogState = MutableStateFlow(LanguageCatalogState())
+    val languageCatalogState: StateFlow<LanguageCatalogState> = _languageCatalogState.asStateFlow()
+
     private var genresGridJob: Job? = null
     private var genreCatalogJob: Job? = null
+    private var languageCatalogJob: Job? = null
 
     private val _resolvingTitle = MutableStateFlow<String?>(null)
     val resolvingTitle: StateFlow<String?> = _resolvingTitle.asStateFlow()
@@ -568,6 +575,138 @@ class MovieBoxViewModel(application: Application) : AndroidViewModel(application
                     }
                 }
                 is ApiResult.Error -> _genreCatalogState.update {
+                    it.copy(isLoadingMore = false, hasMore = false)
+                }
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun openLanguageCatalog(
+        language: String,
+        initialCategory: LanguageCatalogCategory = LanguageCatalogCategory.ANIME,
+        forceRefresh: Boolean = false
+    ) {
+        val cleanLang = language.trim().ifBlank { "Hindi" }
+        val existing = _languageCatalogState.value
+        if (!forceRefresh &&
+            existing.language.equals(cleanLang, ignoreCase = true) &&
+            existing.category == initialCategory &&
+            existing.genre == "All" &&
+            existing.country == "All" &&
+            existing.year == "All" &&
+            existing.items.isNotEmpty()
+        ) {
+            return
+        }
+        fetchLanguageCatalogPage1(
+            LanguageCatalogState(
+                language = cleanLang,
+                category = initialCategory,
+                genre = "All",
+                country = "All",
+                year = "All",
+                sort = LanguageCatalogSort.HOTTEST,
+                isLoading = true,
+                page = 1,
+                hasMore = true
+            )
+        )
+    }
+
+    fun updateLanguageCatalogFilter(
+        language: String? = null,
+        category: LanguageCatalogCategory? = null,
+        genre: String? = null,
+        country: String? = null,
+        year: String? = null,
+        sort: LanguageCatalogSort? = null
+    ) {
+        val cur = _languageCatalogState.value
+        val next = cur.copy(
+            language = language?.trim()?.ifBlank { cur.language } ?: cur.language,
+            category = category ?: cur.category,
+            genre = genre ?: cur.genre,
+            country = country ?: cur.country,
+            year = year ?: cur.year,
+            sort = sort ?: cur.sort,
+            isLoading = true,
+            isLoadingMore = false,
+            page = 1,
+            hasMore = true,
+            items = emptyList(),
+            errorMessage = null
+        )
+        fetchLanguageCatalogPage1(next)
+    }
+
+    private fun fetchLanguageCatalogPage1(targetState: LanguageCatalogState) {
+        languageCatalogJob?.cancel()
+        _languageCatalogState.value = targetState
+        languageCatalogJob = viewModelScope.launch {
+            when (
+                val res = repository.discoverByLanguage(
+                    language = targetState.language,
+                    category = targetState.category,
+                    genre = targetState.genre,
+                    country = targetState.country,
+                    year = targetState.year,
+                    sort = targetState.sort,
+                    page = 1,
+                    perPage = 24
+                )
+            ) {
+                is ApiResult.Success -> _languageCatalogState.value = targetState.copy(
+                    isLoading = false,
+                    page = 1,
+                    hasMore = res.data.size >= 8,
+                    items = res.data,
+                    errorMessage = if (res.data.isEmpty()) {
+                        "No ${targetState.language} ${targetState.category.label.lowercase()} titles matched your filters."
+                    } else null
+                )
+                is ApiResult.Error -> _languageCatalogState.value = targetState.copy(
+                    isLoading = false,
+                    page = 1,
+                    hasMore = false,
+                    errorMessage = res.message
+                )
+                ApiResult.Loading -> Unit
+            }
+        }
+    }
+
+    fun loadMoreLanguageCatalog() {
+        val cur = _languageCatalogState.value
+        if (cur.isLoading || cur.isLoadingMore || !cur.hasMore) return
+        val nextPage = cur.page + 1
+        _languageCatalogState.update { it.copy(isLoadingMore = true) }
+        viewModelScope.launch {
+            when (
+                val res = repository.discoverByLanguage(
+                    language = cur.language,
+                    category = cur.category,
+                    genre = cur.genre,
+                    country = cur.country,
+                    year = cur.year,
+                    sort = cur.sort,
+                    page = nextPage,
+                    perPage = 24
+                )
+            ) {
+                is ApiResult.Success -> {
+                    val merged = (cur.items + res.data).distinctBy { it.subjectId }
+                    val addedNew = merged.size > cur.items.size
+                    _languageCatalogState.update {
+                        it.copy(
+                            isLoadingMore = false,
+                            page = nextPage,
+                            hasMore = addedNew && res.data.isNotEmpty() && nextPage < 10,
+                            items = merged
+                        )
+                    }
+                }
+                is ApiResult.Error -> _languageCatalogState.update {
                     it.copy(isLoadingMore = false, hasMore = false)
                 }
                 ApiResult.Loading -> Unit

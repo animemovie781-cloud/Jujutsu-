@@ -122,6 +122,7 @@ fun HomeScreen(
     onOpenDownloads: () -> Unit = onOpenWatchlist,
     onOpenGenres: () -> Unit = {},
     onOpenGenreCatalog: (String) -> Unit = {},
+    onOpenLanguageCatalog: (String) -> Unit = {},
     onOpenStreamingService: (StreamingServiceItem) -> Unit = { viewModel.openStreamingProvider(it) },
     onDockCollapsedChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier
@@ -174,9 +175,7 @@ fun HomeScreen(
                     onOpenSchedule = { viewModel.openScheduleSheet() },
                     onOpenGenres = onOpenGenres,
                     onSelectLanguage = { lang ->
-                        viewModel.onSearchQueryChanged(lang.searchQuery)
-                        viewModel.submitSearch(lang.searchQuery)
-                        onOpenSearch()
+                        onOpenLanguageCatalog(lang.languageName)
                     },
                     onOpenContinueWatching = onOpenContinueWatching,
                     onOpenStreamingService = onOpenStreamingService,

@@ -84,6 +84,33 @@ data class GenreCatalogState(
     val errorMessage: String? = null
 )
 
+enum class LanguageCatalogCategory(val label: String, val channelId: Int) {
+    MOVIE("Movie", 1),
+    TV_SERIES("TV/Series", 2),
+    ANIME("Anime", 1006)
+}
+
+enum class LanguageCatalogSort(val label: String, val apiValue: String) {
+    HOTTEST("Popular", "Popular"),
+    LATEST("Latest", "Latest"),
+    RATING("Top Rated", "Rating")
+}
+
+data class LanguageCatalogState(
+    val language: String = "Hindi",
+    val category: LanguageCatalogCategory = LanguageCatalogCategory.ANIME,
+    val genre: String = "All",
+    val country: String = "All",
+    val year: String = "All",
+    val sort: LanguageCatalogSort = LanguageCatalogSort.HOTTEST,
+    val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val page: Int = 1,
+    val hasMore: Boolean = true,
+    val items: List<MediaSummary> = emptyList(),
+    val errorMessage: String? = null
+)
+
 enum class DetailTab(val label: String) {
     EPISODES("Episodes"),
     CAST("Cast"),
