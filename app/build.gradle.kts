@@ -16,8 +16,8 @@ android {
     applicationId = "com.kanha.dev"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 2
+    versionName = "1.1"
 
     val githubRepoEnv = (System.getenv("GITHUB_UPDATE_REPO") ?: "animemovie781-cloud/CineStream-Releases")
       .trim()
