@@ -13,6 +13,7 @@
     <string name="action_watchlist_added">In Watchlist</string>
     <string name="section_continue_watching">Continue Watching</string>
     <string name="section_watchlist">My Watchlist</string>
+    <string name="section_stream_in_your_language">Stream in your language</string>
     <string name="search_placeholder">Search movies, series, anime…</string>
     <string name="error_no_internet">No internet connection. Check your network and try again.</string>
     <string name="error_timeout">Server took too long to respond. Tap retry.</string>

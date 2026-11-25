@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -65,6 +67,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,6 +76,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.R
 import com.example.data.local.WatchHistoryEntity
 import com.example.data.model.AiringScheduleItem
 import com.example.data.model.CatalogSourceMode
@@ -169,6 +173,11 @@ fun HomeScreen(
                     onResumeHistory = { entry -> onPlayNow(entry.subjectId, entry.season, entry.episode) },
                     onOpenSchedule = { viewModel.openScheduleSheet() },
                     onOpenGenres = onOpenGenres,
+                    onSelectLanguage = { lang ->
+                        viewModel.onSearchQueryChanged(lang.searchQuery)
+                        viewModel.submitSearch(lang.searchQuery)
+                        onOpenSearch()
+                    },
                     onOpenContinueWatching = onOpenContinueWatching,
                     onOpenStreamingService = onOpenStreamingService,
                     onSeeAllSection = { section ->
@@ -288,6 +297,7 @@ private fun ZangetsuHomeFeedContent(
     onResumeHistory: (WatchHistoryEntity) -> Unit,
     onOpenSchedule: () -> Unit,
     onOpenGenres: () -> Unit,
+    onSelectLanguage: (StreamLanguageCardItem) -> Unit,
     onOpenContinueWatching: () -> Unit,
     onOpenStreamingService: (StreamingServiceItem) -> Unit,
     onSeeAllSection: (HomeFeedSection) -> Unit,
@@ -426,7 +436,28 @@ private fun ZangetsuHomeFeedContent(
                 }
             }
 
-            // 3. First Primary Section ("Recently released" + "See All" right below shortcuts!)
+            // 2.5. Stream in your language horizontal poster carousel right above Recently released
+            item(key = "stream_in_your_language") {
+                Spacer(modifier = Modifier.height(22.dp))
+                SectionHeader(
+                    title = stringResource(R.string.section_stream_in_your_language)
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.testTag("stream_language_row")
+                ) {
+                    items(streamLanguageCards, key = { it.id }) { langCard ->
+                        StreamLanguagePosterCard(
+                            item = langCard,
+                            onClick = { onSelectLanguage(langCard) }
+                        )
+                    }
+                }
+            }
+
+            // 3. First Primary Section ("Recently released" + "See All" right below language rail!)
             val firstSection = feed.sections.firstOrNull()
             if (firstSection != null) {
                 item(key = "section_primary_${firstSection.title}") {
@@ -1351,5 +1382,53 @@ private fun SectionSeeAllSheet(
                 }
             }
         }
+    }
+}
+
+private data class StreamLanguageCardItem(
+    val id: String,
+    val languageName: String,
+    val searchQuery: String,
+    @DrawableRes val drawableRes: Int
+)
+
+private val streamLanguageCards = listOf(
+    StreamLanguageCardItem("hindi", "Hindi", "Hindi", R.drawable.lang_poster_hindi),
+    StreamLanguageCardItem("english", "English", "English", R.drawable.lang_poster_english),
+    StreamLanguageCardItem("japanese", "Japanese", "Japanese", R.drawable.lang_poster_japanese),
+    StreamLanguageCardItem("tamil", "Tamil", "Tamil", R.drawable.lang_poster_tamil),
+    StreamLanguageCardItem("telugu", "Telugu", "Telugu", R.drawable.lang_poster_telugu),
+    StreamLanguageCardItem("malayalam", "Malayalam", "Malayalam", R.drawable.lang_poster_malayalam),
+    StreamLanguageCardItem("bengali", "Bengali", "Bengali", R.drawable.lang_poster_bengali),
+    StreamLanguageCardItem("kannada", "Kannada", "Kannada", R.drawable.lang_poster_kannada),
+    StreamLanguageCardItem("spanish", "Spanish", "Spanish", R.drawable.lang_poster_spanish),
+    StreamLanguageCardItem("french", "French", "French", R.drawable.lang_poster_french)
+)
+
+@Composable
+private fun StreamLanguagePosterCard(
+    item: StreamLanguageCardItem,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = ObsidianElevated,
+        border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.14f)),
+        shadowElevation = 6.dp,
+        modifier = Modifier
+            .width(126.dp)
+            .aspectRatio(3f / 4f)
+            .testTag("language_poster_${item.id}")
+    ) {
+        AsyncImage(
+            model = ImageRequest.Builder(LocalContext.current)
+                .data(item.drawableRes)
+                .crossfade(true)
+                .build(),
+            contentDescription = "Watch in ${item.languageName}",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
     }
 }
